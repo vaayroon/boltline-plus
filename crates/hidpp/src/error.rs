@@ -13,6 +13,8 @@ pub enum Error {
     Decode(#[from] DecodeError),
     #[error("no reply within {0:?}")]
     Timeout(std::time::Duration),
+    #[error("device does not support HID++ feature {0:#06x}")]
+    UnsupportedFeature(u16),
 }
 
 impl Error {

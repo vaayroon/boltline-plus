@@ -1,12 +1,16 @@
-//! Device reachability through the HID++ 2.0 root feature ping.
+//! HID++ 2.0 device access: ping, feature discovery and common features.
+
+use std::collections::HashMap;
 
 use crate::channel::Channel;
 use crate::error::{Error, Hidpp10ErrorCode, ProtocolError};
+use crate::feature::{FeatureFlags, FeatureInfo, id};
 use crate::message::{FunctionCall, Message};
 use crate::transport::Transport;
 
 /// Root feature is always at index 0.
 pub const ROOT_FEATURE_INDEX: u8 = 0x00;
+const ROOT_GET_FEATURE: u8 = 0;
 const ROOT_GET_PROTOCOL_VERSION: u8 = 1;
 const PING_DATA: u8 = 0x5A;
 /// Software ID used by this library for its requests.
@@ -36,11 +40,19 @@ pub enum Presence {
     Hidpp10Only,
 }
 
+fn call(function: u8) -> FunctionCall {
+    FunctionCall::new(function, SW_ID).expect("function IDs used by this crate are < 16")
+}
+
 /// Pings `device_index`. A device that is asleep may miss the first ping
 /// while it reconnects, so a timeout is retried once.
 pub fn ping<T: Transport>(channel: &mut Channel<T>, device_index: u8) -> Result<Presence, Error> {
-    let call = FunctionCall::new(ROOT_GET_PROTOCOL_VERSION, SW_ID).expect("valid call");
-    let req = Message::feature_request(device_index, ROOT_FEATURE_INDEX, call, &[0, 0, PING_DATA])?;
+    let req = Message::feature_request(
+        device_index,
+        ROOT_FEATURE_INDEX,
+        call(ROOT_GET_PROTOCOL_VERSION),
+        &[0, 0, PING_DATA],
+    )?;
     let mut retried = false;
     loop {
         return match channel.request(&req) {
@@ -66,6 +78,195 @@ pub fn ping<T: Transport>(channel: &mut Channel<T>, device_index: u8) -> Result<
     }
 }
 
+/// Battery state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Battery {
+    /// State of charge in percent, when the device reports it.
+    pub percent: Option<u8>,
+    pub charging: ChargingStatus,
+}
+
+/// Charging status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChargingStatus {
+    Discharging,
+    Charging,
+    Full,
+    Error,
+    Unknown(u8),
+}
+
+/// Easy-Switch host state from the Change Host feature (`0x1814`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostInfo {
+    /// Number of host channels.
+    pub count: u8,
+    /// Current channel, 0-based.
+    pub current: u8,
+}
+
+/// A device reachable at a given index, with a cache of resolved features.
+pub struct Device<'a, T> {
+    channel: &'a mut Channel<T>,
+    index: u8,
+    features: HashMap<u16, Option<u8>>,
+}
+
+impl<'a, T: Transport> Device<'a, T> {
+    pub fn new(channel: &'a mut Channel<T>, index: u8) -> Self {
+        Self {
+            channel,
+            index,
+            features: HashMap::new(),
+        }
+    }
+
+    /// Device index used to address this device.
+    pub fn index(&self) -> u8 {
+        self.index
+    }
+
+    /// Calls `function` of the feature at `feature_index`.
+    pub fn call(
+        &mut self,
+        feature_index: u8,
+        function: u8,
+        params: &[u8],
+    ) -> Result<Message, Error> {
+        let req = Message::feature_request(self.index, feature_index, call(function), params)?;
+        self.channel.request(&req)
+    }
+
+    /// Resolves a feature ID to its index on this device through the root
+    /// feature. Returns `None` if the device does not support it.
+    pub fn feature_index(&mut self, feature_id: u16) -> Result<Option<u8>, Error> {
+        if feature_id == id::ROOT {
+            return Ok(Some(ROOT_FEATURE_INDEX));
+        }
+        if let Some(cached) = self.features.get(&feature_id) {
+            return Ok(*cached);
+        }
+        let reply = self.call(
+            ROOT_FEATURE_INDEX,
+            ROOT_GET_FEATURE,
+            &feature_id.to_be_bytes(),
+        )?;
+        let index = match reply.params()[0] {
+            0 => None,
+            i => Some(i),
+        };
+        self.features.insert(feature_id, index);
+        Ok(index)
+    }
+
+    fn require(&mut self, feature_id: u16) -> Result<u8, Error> {
+        self.feature_index(feature_id)?
+            .ok_or(Error::UnsupportedFeature(feature_id))
+    }
+
+    /// Lists every feature through the Feature Set feature (`0x0001`).
+    pub fn features(&mut self) -> Result<Vec<FeatureInfo>, Error> {
+        let fs = self.require(id::FEATURE_SET)?;
+        let count = self.call(fs, 0, &[])?.params()[0];
+        let mut out = vec![FeatureInfo {
+            index: ROOT_FEATURE_INDEX,
+            id: id::ROOT,
+            flags: FeatureFlags::default(),
+            version: 0,
+        }];
+        for index in 1..=count {
+            let p = self.call(fs, 1, &[index])?;
+            let info = parse_feature_set_entry(index, p.params());
+            self.features.insert(info.id, Some(index));
+            out.push(info);
+        }
+        Ok(out)
+    }
+
+    /// Device marketing name through Device Name (`0x0005`).
+    pub fn name(&mut self) -> Result<String, Error> {
+        let fi = self.require(id::DEVICE_NAME)?;
+        let len = usize::from(self.call(fi, 0, &[])?.params()[0]);
+        let mut name = Vec::with_capacity(len);
+        while name.len() < len {
+            let offset = u8::try_from(name.len()).unwrap_or(u8::MAX);
+            let reply = self.call(fi, 1, &[offset])?;
+            let chunk = reply.params();
+            let take = (len - name.len()).min(chunk.len());
+            if take == 0 {
+                break;
+            }
+            name.extend_from_slice(&chunk[..take]);
+        }
+        Ok(String::from_utf8_lossy(&name)
+            .trim_end_matches('\0')
+            .to_owned())
+    }
+
+    /// Battery through Unified Battery (`0x1004`), falling back to Battery
+    /// Status (`0x1000`).
+    pub fn battery(&mut self) -> Result<Battery, Error> {
+        if let Some(fi) = self.feature_index(id::UNIFIED_BATTERY)? {
+            let reply = self.call(fi, 1, &[])?;
+            return Ok(parse_unified_battery(reply.params()));
+        }
+        if let Some(fi) = self.feature_index(id::BATTERY_STATUS)? {
+            let reply = self.call(fi, 0, &[])?;
+            return Ok(parse_battery_status(reply.params()));
+        }
+        Err(Error::UnsupportedFeature(id::UNIFIED_BATTERY))
+    }
+
+    /// Current Easy-Switch channel through Change Host (`0x1814`).
+    pub fn host_info(&mut self) -> Result<HostInfo, Error> {
+        let fi = self.require(id::CHANGE_HOST)?;
+        let p = self.call(fi, 0, &[])?;
+        Ok(HostInfo {
+            count: p.params()[0],
+            current: p.params()[1],
+        })
+    }
+}
+
+/// Parses a Feature Set `getFeatureID` reply: `[id_hi, id_lo, flags, version]`.
+pub fn parse_feature_set_entry(index: u8, params: &[u8]) -> FeatureInfo {
+    FeatureInfo {
+        index,
+        id: u16::from_be_bytes([params[0], params[1]]),
+        flags: FeatureFlags(params[2]),
+        version: params[3],
+    }
+}
+
+/// Parses a Unified Battery `get_status` reply:
+/// `[state_of_charge, level_flags, charging_status, external_power]`.
+pub fn parse_unified_battery(params: &[u8]) -> Battery {
+    Battery {
+        percent: (params[0] <= 100 && params[0] > 0).then_some(params[0]),
+        charging: match params[2] {
+            0 => ChargingStatus::Discharging,
+            1 | 2 => ChargingStatus::Charging,
+            3 => ChargingStatus::Full,
+            4 => ChargingStatus::Error,
+            other => ChargingStatus::Unknown(other),
+        },
+    }
+}
+
+/// Parses a Battery Status `getBatteryLevelStatus` reply:
+/// `[level, next_level, status]`.
+pub fn parse_battery_status(params: &[u8]) -> Battery {
+    Battery {
+        percent: (params[0] <= 100 && params[0] > 0).then_some(params[0]),
+        charging: match params[2] {
+            0 => ChargingStatus::Discharging,
+            1 | 2 => ChargingStatus::Charging,
+            3 => ChargingStatus::Full,
+            other => ChargingStatus::Unknown(other),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -79,11 +280,16 @@ mod tests {
         Channel::new(mock).with_timeout(Duration::from_millis(10))
     }
 
+    fn long(dev: u8, feat: u8, addr: u8, params: &[u8]) -> Vec<u8> {
+        let mut v = vec![0x11, dev, feat, addr];
+        v.extend_from_slice(params);
+        v.resize(20, 0);
+        v
+    }
+
     #[test]
     fn online_device_reports_protocol_version() {
-        let mut reply = vec![0x11, 0x01, 0x00, 0x1A, 0x04, 0x05, 0x5A];
-        reply.resize(20, 0);
-        let mut ch = channel(vec![reply]);
+        let mut ch = channel(vec![long(1, 0, 0x1A, &[0x04, 0x05, 0x5A])]);
 
         assert_eq!(
             ping(&mut ch, 1).unwrap(),
@@ -112,5 +318,94 @@ mod tests {
         let mut ch = channel(vec![]);
         assert_eq!(ping(&mut ch, 1).unwrap(), Presence::Unreachable);
         assert_eq!(ch.transport().written.len(), 2);
+    }
+
+    #[test]
+    fn resolves_feature_index_via_root_and_caches_it() {
+        let mut ch = channel(vec![long(1, 0, 0x0A, &[0x09, 0x00, 0x01])]);
+        let mut dev = Device::new(&mut ch, 1);
+
+        assert_eq!(dev.feature_index(id::CHANGE_HOST).unwrap(), Some(0x09));
+        assert_eq!(dev.feature_index(id::CHANGE_HOST).unwrap(), Some(0x09));
+        assert_eq!(
+            ch.transport().written,
+            vec![vec![0x10, 0x01, 0x00, 0x0A, 0x18, 0x14, 0x00]]
+        );
+    }
+
+    #[test]
+    fn unsupported_feature_resolves_to_none_and_errors_when_required() {
+        let mut ch = channel(vec![long(1, 0, 0x0A, &[0x00])]);
+        let mut dev = Device::new(&mut ch, 1);
+
+        assert!(matches!(
+            dev.host_info().unwrap_err(),
+            Error::UnsupportedFeature(id::CHANGE_HOST)
+        ));
+        assert_eq!(dev.feature_index(id::CHANGE_HOST).unwrap(), None);
+    }
+
+    #[test]
+    fn lists_features_through_feature_set() {
+        let mut ch = channel(vec![
+            long(1, 0, 0x0A, &[0x01]),                   // root: feature set at index 1
+            long(1, 1, 0x0A, &[0x02]),                   // getCount = 2
+            long(1, 1, 0x1A, &[0x00, 0x01, 0, 0]),       // index 1: 0x0001
+            long(1, 1, 0x1A, &[0x18, 0x14, 0x00, 0x01]), // index 2: 0x1814
+        ]);
+        let mut dev = Device::new(&mut ch, 1);
+
+        let features = dev.features().unwrap();
+
+        let ids: Vec<u16> = features.iter().map(|f| f.id).collect();
+        assert_eq!(ids, vec![0x0000, 0x0001, 0x1814]);
+        assert_eq!(features[2].index, 2);
+        assert_eq!(features[2].version, 1);
+        // Learned indexes are cached: no extra root lookup needed.
+        assert_eq!(dev.feature_index(id::CHANGE_HOST).unwrap(), Some(2));
+    }
+
+    #[test]
+    fn reads_multi_chunk_device_name() {
+        let mut ch = channel(vec![
+            long(3, 0, 0x0A, &[0x02]),             // root: device name at index 2
+            long(3, 2, 0x0A, &[20]),               // length 20
+            long(3, 2, 0x1A, b"Wireless Mouse M"), // 16 bytes per chunk
+            long(3, 2, 0x1A, b"X Ma"),
+        ]);
+        let mut dev = Device::new(&mut ch, 3);
+        assert_eq!(dev.name().unwrap(), "Wireless Mouse MX Ma");
+    }
+
+    #[test]
+    fn parses_battery_replies() {
+        assert_eq!(
+            parse_unified_battery(&[85, 0x04, 0x00, 0x00]),
+            Battery {
+                percent: Some(85),
+                charging: ChargingStatus::Discharging
+            }
+        );
+        assert_eq!(
+            parse_unified_battery(&[0, 0x08, 0x03, 0x01]).charging,
+            ChargingStatus::Full
+        );
+        assert_eq!(parse_battery_status(&[50, 20, 1]).percent, Some(50));
+    }
+
+    #[test]
+    fn reads_host_info() {
+        let mut ch = channel(vec![
+            long(1, 0, 0x0A, &[0x09]),
+            long(1, 9, 0x0A, &[0x03, 0x00, 0x00]),
+        ]);
+        let mut dev = Device::new(&mut ch, 1);
+        assert_eq!(
+            dev.host_info().unwrap(),
+            HostInfo {
+                count: 3,
+                current: 0
+            }
+        );
     }
 }

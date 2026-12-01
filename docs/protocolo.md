@@ -131,3 +131,54 @@ request params `[0, 0, ping_byte]`, reply params `[major, minor, ping_byte]`.
 
 A device that is asleep may miss the first ping (no reply within 500 ms)
 and answer the next one, so pings are retried once on timeout.
+
+## Feature discovery (HID++ 2.0)
+
+- Root (`0x0000`, always index 0), function 0 `getFeature(feature_id_be16)`:
+  reply `[index, flags, version]`; index 0 means unsupported.
+- Feature Set (`0x0001`): function 0 `getCount` → `[count]` (root excluded);
+  function 1 `getFeatureID(index)` → `[id_hi, id_lo, flags, version]`.
+- Flags: `0x80` obsolete, `0x40` hidden, `0x20` engineering.
+
+Feature indexes are per device and per firmware. On our hardware the same
+feature can even have a different version (Change Host is v2 on the
+keyboard and v1 on the mouse), which is why indexes are always resolved at
+runtime.
+
+### MX Keys S (34 features)
+
+`0000 0001 0003 0005 1d4b 0020 0007 0011 1004 1b04 1814(v2) 1815(v2) 1982
+40a3 4220 4521 4531 4540 00c3`, plus hidden/engineering ones
+`1802 1803 1807 1816 1805 1830 1891 18a1 1e00 1e02 1602 1eb0 1861 1a20 18b0`.
+
+### MX Master 3S (36 features)
+
+`0000 0001 0003 0005 1d4b 0020 0021 0007 1004 1b04 1814(v1) 1815(v2) 2250
+2201 2110 2121 2150 2251 00c3`, plus hidden/engineering ones
+`1802 1803 1806 1816 1805 1830 1891 18a1 1e00 1e02 1602 1eb0 1861 9300
+9001 1e22 9205`.
+
+## Device Name (`0x0005`)
+
+Function 0 → `[length]`; function 1 `getDeviceName(offset)` → up to 16
+name bytes. The mouse reports `MX Master 3S For Mac`; the name stored in
+the receiver (`MX Master 3S M`) is a truncated copy.
+
+## Unified Battery (`0x1004`)
+
+Function 1 `get_status` → `[state_of_charge %, level_flags, charging_status,
+external_power]`. Level flags: `0x01` critical, `0x02` low, `0x04` good,
+`0x08` full. Charging status: 0 discharging, 1-2 charging, 3 full, 4 error.
+
+| device | reply | meaning |
+|---|---|---|
+| MX Keys S | `64 08 00 00` | 100 %, level full, discharging |
+| MX Master 3S | `5f 08 00 00` | 95 %, level full, discharging |
+
+Fallback for older devices: Battery Status (`0x1000`) function 0 →
+`[level %, next_level %, status]`.
+
+## Change Host (`0x1814`)
+
+Function 0 `getHostInfo` → `[host_count, current_host (0-based), ...]`.
+Both devices reply `03 00`: 3 channels, currently on channel 1.

@@ -10,6 +10,7 @@ pub mod device;
 #[cfg(feature = "hidapi")]
 pub mod discovery;
 pub mod error;
+pub mod feature;
 pub mod message;
 pub mod receiver;
 pub mod transport;
