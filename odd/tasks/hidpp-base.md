@@ -13,8 +13,8 @@ Delivery: ask-on-risk. Test runner: `cargo test --workspace`.
 - S8: "Documenta en `docs/protocolo.md` lo que aprendas del protocolo (mensajes, funciones, respuestas reales de mis dispositivos)."
 
 ## Tasks
-- [x] T1 (S1, S2, S7) workspace, CI, HID++ message codec + unit tests — inline — commit: see L3
-- [ ] T2 (S3, S4, S8) hidapi transport, udev rule, receiver/device discovery (HID++ 1.0) — inline
+- [x] T1 (S1, S2, S7) workspace, CI, HID++ message codec + unit tests — inline — commit ed93ca0
+- [x] T2 (S3, S4, S8) hidapi transport, udev rule, receiver/device discovery (HID++ 1.0) — inline — commit 763bea3
 - [ ] T3 (S4, S5, S8) HID++ 2.0 root/feature set, name, battery, current host; `list`, `features` — inline
 - [ ] T4 (S6, S8) `switch` with paired-host check (HostsInfo 0x1815); user confirmation before real test — inline
 
@@ -22,3 +22,4 @@ Delivery: ask-on-risk. Test runner: `cargo test --workspace`.
 - L1 (2026-12-01): "Lee el CLAUDE.md y empezamos con el desarrollo de este proyecto como me digas." Requirements: CLAUDE.md phases 1-2.
 - L2 (2026-12-01): System exploration: Bolt receiver 046d:c548, HID++ interface = interface 2 (hidraw3), kernel driver hid-generic (no logitech-dj split; address devices by index), session X11/qtile (not Wayland). Plan approved. Logitune purged by user ("logitune eliminado purgeado y apruebo el plan").
 - L3 (2026-12-01): T1 done. `cargo test --workspace`: 13 passed; `cargo clippy --workspace --all-targets -D warnings`: clean; `cargo fmt --check`: clean. RED not observed separately (tests and codec written in the same step). Windows CI not run yet (needs push). Next: T2 transport + udev rule + discovery.
+- L4 (2026-12-01): T2 done (763bea3). Real hardware: `boltline list` shows Bolt receiver /dev/hidraw3 (2 connected), slot 1 MX KEYS S (B378, HID++ 4.5), slot 3 MX Master 3S (B034, HID++ 4.5). Tests 26 passed, clippy clean. Findings in docs/protocolo.md (0xB5 layouts, ping replies, hidapi duplicate path, asleep device retry). udev rule udev/70-boltline.rules not installed yet (user sudo). Windows build unverified locally (no mingw); pending CI.
