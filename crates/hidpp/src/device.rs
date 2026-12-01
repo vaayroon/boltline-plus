@@ -105,6 +105,26 @@ pub struct HostInfo {
     pub current: u8,
 }
 
+/// Pairing state of one host channel from Hosts Info (`0x1815`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostSlot {
+    /// Channel, 0-based.
+    pub host: u8,
+    pub paired: bool,
+    /// Bus type code as reported by the device (observed `5` for Bolt).
+    pub bus: u8,
+}
+
+/// Parses a Hosts Info `getHostInfo(host)` reply:
+/// `[host, status, bus, pages, name_len, name_max_len]`.
+pub fn parse_host_slot(params: &[u8]) -> HostSlot {
+    HostSlot {
+        host: params[0],
+        paired: params[1] == 1,
+        bus: params[2],
+    }
+}
+
 /// A device reachable at a given index, with a cache of resolved features.
 pub struct Device<'a, T> {
     channel: &'a mut Channel<T>,
@@ -225,6 +245,27 @@ impl<'a, T: Transport> Device<'a, T> {
             count: p.params()[0],
             current: p.params()[1],
         })
+    }
+}
+
+impl<T: Transport> Device<'_, T> {
+    /// Pairing state of every host channel through Hosts Info (`0x1815`).
+    pub fn host_slots(&mut self) -> Result<Vec<HostSlot>, Error> {
+        let count = self.host_info()?.count;
+        let fi = self.require(id::HOSTS_INFO)?;
+        (0..count)
+            .map(|host| Ok(parse_host_slot(self.call(fi, 1, &[host])?.params())))
+            .collect()
+    }
+
+    /// Switches the device to `host` (0-based) through Change Host
+    /// (`0x1814`). The device leaves this host immediately, so no reply is
+    /// awaited. Callers must check the target host first, see
+    /// [`crate::switch::plan`].
+    pub fn set_current_host(&mut self, host: u8) -> Result<(), Error> {
+        let fi = self.require(id::CHANGE_HOST)?;
+        let req = Message::feature_request(self.index, fi, call(1), &[host])?;
+        self.channel.send(&req)
     }
 }
 
@@ -391,6 +432,31 @@ mod tests {
             ChargingStatus::Full
         );
         assert_eq!(parse_battery_status(&[50, 20, 1]).percent, Some(50));
+    }
+
+    #[test]
+    fn parses_real_host_slots() {
+        // Real MX Keys S replies: channels 1 and 2 paired, 3 empty.
+        assert_eq!(
+            parse_host_slot(&[0x00, 0x01, 0x05, 0x01, 0x09, 0x18]),
+            HostSlot {
+                host: 0,
+                paired: true,
+                bus: 5
+            }
+        );
+        assert!(!parse_host_slot(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x18]).paired);
+    }
+
+    #[test]
+    fn set_current_host_sends_without_waiting() {
+        let mut ch = channel(vec![long(1, 0, 0x0A, &[0x0A])]); // root: 0x1814 at 10
+        let mut dev = Device::new(&mut ch, 1);
+        dev.set_current_host(1).unwrap();
+        assert_eq!(
+            ch.transport().written.last().unwrap(),
+            &vec![0x10, 0x01, 0x0A, 0x1A, 0x01, 0x00, 0x00]
+        );
     }
 
     #[test]

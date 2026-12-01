@@ -13,6 +13,7 @@ pub mod error;
 pub mod feature;
 pub mod message;
 pub mod receiver;
+pub mod switch;
 pub mod transport;
 
 pub use channel::Channel;

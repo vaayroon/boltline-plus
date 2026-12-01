@@ -35,6 +35,13 @@ impl<T: Transport> Channel<T> {
         self
     }
 
+    /// Sends a message without waiting for a reply. Used for commands after
+    /// which the device may disconnect (e.g. changing host).
+    pub fn send(&mut self, message: &Message) -> Result<(), Error> {
+        tracing::debug!(?message, "send (no reply expected)");
+        self.transport.write_report(&message.encode())
+    }
+
     /// Sends `request` and returns its reply. Error replies become
     /// [`Error::Protocol`].
     pub fn request(&mut self, request: &Message) -> Result<Message, Error> {

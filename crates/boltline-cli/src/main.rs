@@ -6,6 +6,7 @@ use hidpp::Channel;
 use hidpp::device::{Battery, ChargingStatus, Device, HostInfo, Presence};
 use hidpp::discovery::{DeviceDetails, DeviceEntry, Node, devices, discover};
 use hidpp::feature;
+use hidpp::switch::{SwitchCandidate, plan};
 use hidpp::transport::hidapi::HidBackend;
 use tracing_subscriber::EnvFilter;
 
@@ -33,10 +34,19 @@ enum Command {
         /// Device to inspect: number shown by `list` or part of its name.
         device: String,
     },
-    /// Switch keyboard and mouse to another Easy-Switch channel.
+    /// Switch every Easy-Switch device (keyboard and mouse) to another channel.
+    ///
+    /// Refuses unless every device confirms that the target channel has a
+    /// paired host.
     Switch {
-        /// Target channel (1-3).
+        /// Target channel, as printed on the device (1-3).
         channel: u8,
+        /// Show what would happen without switching.
+        #[arg(long)]
+        dry_run: bool,
+        /// Do not ask for confirmation.
+        #[arg(short, long)]
+        yes: bool,
     },
 }
 
@@ -60,7 +70,11 @@ fn main() -> anyhow::Result<()> {
     match cli.command {
         Command::List => list(),
         Command::Features { device } => features(&device),
-        Command::Switch { .. } => bail!("`switch` is not implemented yet"),
+        Command::Switch {
+            channel,
+            dry_run,
+            yes,
+        } => switch(channel, dry_run, yes),
     }
 }
 
@@ -238,4 +252,78 @@ fn features(selector: &str) -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+fn switch(channel: u8, dry_run: bool, yes: bool) -> anyhow::Result<()> {
+    let backend = backend()?;
+    let entries: Vec<DeviceEntry> = devices(&discover(&backend))
+        .into_iter()
+        .filter(|e| e.details.as_ref().is_some_and(|d| d.host.is_some()))
+        .collect();
+
+    let mut candidates = Vec::new();
+    for e in &entries {
+        let host = e
+            .details
+            .as_ref()
+            .and_then(|d| d.host)
+            .expect("filtered above");
+        let mut ch = Channel::new(backend.open(&e.address.interface)?);
+        let slots = Device::new(&mut ch, e.address.index)
+            .host_slots()
+            .map_err(|err| tracing::warn!(device = %e.name, error = %err, "cannot read host slots"))
+            .ok();
+        candidates.push(SwitchCandidate {
+            name: &e.name,
+            host,
+            slots,
+        });
+    }
+
+    let moves = plan(&candidates, channel)?;
+    if moves.is_empty() {
+        println!("All devices are already on channel {channel}.");
+        return Ok(());
+    }
+    for m in &moves {
+        println!(
+            "{}: channel {} -> {} (host paired)",
+            m.name,
+            m.from + 1,
+            m.to + 1
+        );
+    }
+    if dry_run {
+        println!("Dry run: nothing switched.");
+        return Ok(());
+    }
+    if !yes && !confirm(channel)? {
+        println!("Cancelled.");
+        return Ok(());
+    }
+    for m in &moves {
+        let e = entries
+            .iter()
+            .find(|e| e.name == m.name)
+            .expect("move comes from entries");
+        let mut ch = Channel::new(backend.open(&e.address.interface)?);
+        Device::new(&mut ch, e.address.index)
+            .set_current_host(m.to)
+            .with_context(|| format!("cannot switch {}", e.name))?;
+        println!("{}: switched to channel {}", m.name, m.to + 1);
+    }
+    Ok(())
+}
+
+fn confirm(channel: u8) -> anyhow::Result<bool> {
+    use std::io::Write;
+    println!(
+        "These devices will stop controlling this computer and move to the host on channel {channel}."
+    );
+    println!("To come back, press the Easy-Switch button of the previous channel on each device.");
+    print!("Type 'yes' to continue: ");
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    Ok(answer.trim().eq_ignore_ascii_case("yes"))
 }

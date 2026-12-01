@@ -182,3 +182,31 @@ Fallback for older devices: Battery Status (`0x1000`) function 0 →
 
 Function 0 `getHostInfo` → `[host_count, current_host (0-based), ...]`.
 Both devices reply `03 00`: 3 channels, currently on channel 1.
+
+## Hosts Info (`0x1815`)
+
+Only read functions are used.
+
+- Function 0 `getFeatureInfo` → observed `13 08 03` on both devices
+  (third byte = 3 hosts; first two bytes not decoded yet).
+- Function 1 `getHostInfo(host)` → `[host, status, bus, pages, name_len, name_max_len]`.
+  `status` 1 = paired, 0 = empty.
+- Function 2 `getHostDescriptor(host, page)` → `[host, 0xa0, 0x01, 6 bytes, ...]`
+  for paired hosts; `InvalidArgument` for an empty host. The 6 bytes are
+  identical on keyboard and mouse for the same channel, so they likely
+  identify the host's receiver. Not decoded further.
+
+| host | MX Keys S `getHostInfo` | MX Master 3S `getHostInfo` | descriptor page 0 |
+|---|---|---|---|
+| 0 (channel 1) | `00 01 05 01 09 18` | `00 01 05 01 16 18` | `00 a0 01 1b ea 03 88 54 e8` |
+| 1 (channel 2) | `01 01 05 01 09 18` | `01 01 05 01 09 18` | `01 a0 01 b9 4e e2 97 0c c3` |
+| 2 (channel 3) | `02 00 00 00 00 18` | `02 00 00 00 00 18` | error `InvalidArgument` |
+
+## Change Host: switching
+
+Function 1 `setCurrentHost(host)` with `host` 0-based. The device leaves
+the current host immediately, so `boltline` does not wait for a reply.
+
+Safety rule implemented in `hidpp::switch::plan`: a switch is refused unless
+every target device reports, through Hosts Info, that the target channel is
+paired. If any device cannot be verified, nothing is switched.
