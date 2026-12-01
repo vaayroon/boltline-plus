@@ -1,0 +1,13 @@
+/target
+
+# Local agent tooling
+/.atl/
+
+# Reverse-engineering material: never commit Options+ binaries,
+# decompiled output or captures (clean-room policy).
+/re-targets/
+*.pcap
+*.pcapng
+*.gpr
+*.rep/
+/decompiled/

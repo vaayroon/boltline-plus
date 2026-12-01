@@ -1,0 +1,334 @@
+//! `boltline`: command line interface for BoltLine+.
+
+use anyhow::{Context, bail};
+use clap::{Parser, Subcommand};
+use hidpp::Channel;
+use hidpp::device::{Battery, ChargingStatus, Device, HostInfo, Presence};
+use hidpp::discovery::{DeviceDetails, DeviceEntry, Node, devices, discover};
+use hidpp::feature;
+use hidpp::switch::{SwitchCandidate, plan};
+use hidpp::transport::hidapi::HidBackend;
+use tracing_subscriber::EnvFilter;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "boltline",
+    version,
+    about = "Manage Logitech HID++ devices (Bolt, Bluetooth)"
+)]
+struct Cli {
+    /// Increase log verbosity (-v debug, -vv trace). `RUST_LOG` overrides it.
+    #[arg(short, long, action = clap::ArgAction::Count, global = true)]
+    verbose: u8,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// List receivers and devices with battery and current channel.
+    List,
+    /// List the HID++ 2.0 features supported by a device.
+    Features {
+        /// Device to inspect: number shown by `list` or part of its name.
+        device: String,
+    },
+    /// Switch every Easy-Switch device (keyboard and mouse) to another channel.
+    ///
+    /// Refuses unless every device confirms that the target channel has a
+    /// paired host.
+    Switch {
+        /// Target channel, as printed on the device (1-3).
+        channel: u8,
+        /// Show what would happen without switching.
+        #[arg(long)]
+        dry_run: bool,
+        /// Do not ask for confirmation.
+        #[arg(short, long)]
+        yes: bool,
+    },
+}
+
+fn init_tracing(verbose: u8) {
+    let default = match verbose {
+        0 => "warn",
+        1 => "debug",
+        _ => "trace",
+    };
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .init();
+}
+
+fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    init_tracing(cli.verbose);
+
+    match cli.command {
+        Command::List => list(),
+        Command::Features { device } => features(&device),
+        Command::Switch {
+            channel,
+            dry_run,
+            yes,
+        } => switch(channel, dry_run, yes),
+    }
+}
+
+fn backend() -> anyhow::Result<HidBackend> {
+    HidBackend::new().context("cannot initialise HID access")
+}
+
+fn presence(p: Presence) -> String {
+    match p {
+        Presence::Online(v) => format!("online, HID++ {v}"),
+        Presence::Unreachable => "offline".into(),
+        Presence::Hidpp10Only => "HID++ 1.0 only".into(),
+    }
+}
+
+fn battery(b: Option<Battery>) -> String {
+    let Some(b) = b else {
+        return "battery ?".into();
+    };
+    let pct = b.percent.map_or("?".into(), |p| format!("{p}%"));
+    match b.charging {
+        ChargingStatus::Discharging => format!("battery {pct}"),
+        ChargingStatus::Charging => format!("battery {pct} (charging)"),
+        ChargingStatus::Full => format!("battery {pct} (full)"),
+        ChargingStatus::Error => format!("battery {pct} (charging error)"),
+        ChargingStatus::Unknown(s) => format!("battery {pct} (status {s})"),
+    }
+}
+
+fn channel(h: Option<HostInfo>) -> String {
+    h.map_or("channel ?".into(), |h| {
+        format!("channel {}/{}", h.current + 1, h.count)
+    })
+}
+
+fn details_line(p: Presence, d: Option<&DeviceDetails>) -> String {
+    match d {
+        Some(d) => format!(
+            "{}, {}, {}",
+            presence(p),
+            battery(d.battery),
+            channel(d.host)
+        ),
+        None => presence(p),
+    }
+}
+
+fn list() -> anyhow::Result<()> {
+    let nodes = discover(&backend()?);
+    if nodes.is_empty() {
+        println!("No Logitech HID++ devices found (on Linux, check udev/README.md).");
+        return Ok(());
+    }
+    let mut number = 0;
+    for node in &nodes {
+        match node {
+            Node::Receiver {
+                interface,
+                kind,
+                connected,
+                devices,
+            } => {
+                let kind =
+                    kind.map_or("Unknown receiver".to_owned(), |k| format!("{k:?} receiver"));
+                let online = devices
+                    .iter()
+                    .filter(|d| matches!(d.presence, Presence::Online(_)))
+                    .count();
+                tracing::debug!(?connected, "receiver register 0x02 count");
+                println!(
+                    "{kind} {:04x}:{:04x} at {} ({online}/{} devices online)",
+                    interface.vendor_id,
+                    interface.product_id,
+                    interface.path(),
+                    devices.len()
+                );
+                for d in devices {
+                    number += 1;
+                    let p = &d.pairing;
+                    let name = d
+                        .details
+                        .as_ref()
+                        .and_then(|x| x.name.as_deref())
+                        .or(p.name.as_deref())
+                        .unwrap_or("?");
+                    println!(
+                        "  {number}. {name} [slot {}, {:?}, wpid {:04X}] {}",
+                        p.slot,
+                        p.kind,
+                        p.wpid,
+                        details_line(d.presence, d.details.as_ref())
+                    );
+                }
+            }
+            Node::Direct {
+                interface,
+                presence: p,
+                details,
+            } => {
+                number += 1;
+                let name = details
+                    .as_ref()
+                    .and_then(|x| x.name.as_deref())
+                    .or(interface.product.as_deref())
+                    .unwrap_or("?");
+                println!(
+                    "{number}. {name} [{:?} {:04x}:{:04x} at {}] {}",
+                    interface.bus,
+                    interface.vendor_id,
+                    interface.product_id,
+                    interface.path(),
+                    details_line(*p, details.as_ref())
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Picks one device by list number or case-insensitive name substring.
+fn select<'a>(entries: &'a [DeviceEntry], selector: &str) -> anyhow::Result<&'a DeviceEntry> {
+    if let Ok(n) = selector.parse::<usize>() {
+        return entries
+            .get(n.wrapping_sub(1))
+            .with_context(|| format!("no device number {n} (see `boltline list`)"));
+    }
+    let needle = selector.to_lowercase();
+    let matches: Vec<_> = entries
+        .iter()
+        .filter(|e| e.name.to_lowercase().contains(&needle))
+        .collect();
+    match matches.as_slice() {
+        [one] => Ok(one),
+        [] => bail!("no device matches {selector:?} (see `boltline list`)"),
+        many => bail!(
+            "{selector:?} matches several devices: {}",
+            many.iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+fn features(selector: &str) -> anyhow::Result<()> {
+    let backend = backend()?;
+    let entries = devices(&discover(&backend));
+    let entry = select(&entries, selector)?;
+    if !matches!(entry.presence, Presence::Online(_)) {
+        bail!(
+            "{} is not reachable ({})",
+            entry.name,
+            presence(entry.presence)
+        );
+    }
+    let mut ch = Channel::new(backend.open(&entry.address.interface)?);
+    let list = Device::new(&mut ch, entry.address.index)
+        .features()
+        .with_context(|| format!("cannot read features of {}", entry.name))?;
+    println!("{} ({} features)", entry.name, list.len());
+    println!("  idx  id      ver  flags  name");
+    for f in list {
+        let mut flags = String::new();
+        if f.flags.obsolete() {
+            flags.push('O');
+        }
+        if f.flags.hidden() {
+            flags.push('H');
+        }
+        if f.flags.engineering() {
+            flags.push('E');
+        }
+        println!(
+            "  {:>3}  {:#06x}  {:>3}  {:<5}  {}",
+            f.index,
+            f.id,
+            f.version,
+            flags,
+            feature::name(f.id).unwrap_or("?")
+        );
+    }
+    Ok(())
+}
+
+fn switch(channel: u8, dry_run: bool, yes: bool) -> anyhow::Result<()> {
+    let backend = backend()?;
+    let entries: Vec<DeviceEntry> = devices(&discover(&backend))
+        .into_iter()
+        .filter(|e| e.details.as_ref().is_some_and(|d| d.host.is_some()))
+        .collect();
+
+    let mut candidates = Vec::new();
+    for e in &entries {
+        let host = e
+            .details
+            .as_ref()
+            .and_then(|d| d.host)
+            .expect("filtered above");
+        let mut ch = Channel::new(backend.open(&e.address.interface)?);
+        let slots = Device::new(&mut ch, e.address.index)
+            .host_slots()
+            .map_err(|err| tracing::warn!(device = %e.name, error = %err, "cannot read host slots"))
+            .ok();
+        candidates.push(SwitchCandidate {
+            name: &e.name,
+            host,
+            slots,
+        });
+    }
+
+    let moves = plan(&candidates, channel)?;
+    if moves.is_empty() {
+        println!("All devices are already on channel {channel}.");
+        return Ok(());
+    }
+    for m in &moves {
+        println!(
+            "{}: channel {} -> {} (host paired)",
+            m.name,
+            m.from + 1,
+            m.to + 1
+        );
+    }
+    if dry_run {
+        println!("Dry run: nothing switched.");
+        return Ok(());
+    }
+    if !yes && !confirm(channel)? {
+        println!("Cancelled.");
+        return Ok(());
+    }
+    for m in &moves {
+        let e = entries
+            .iter()
+            .find(|e| e.name == m.name)
+            .expect("move comes from entries");
+        let mut ch = Channel::new(backend.open(&e.address.interface)?);
+        Device::new(&mut ch, e.address.index)
+            .set_current_host(m.to)
+            .with_context(|| format!("cannot switch {}", e.name))?;
+        println!("{}: switched to channel {}", m.name, m.to + 1);
+    }
+    Ok(())
+}
+
+fn confirm(channel: u8) -> anyhow::Result<bool> {
+    use std::io::Write;
+    println!(
+        "These devices will stop controlling this computer and move to the host on channel {channel}."
+    );
+    println!("To come back, press the Easy-Switch button of the previous channel on each device.");
+    print!("Type 'yes' to continue: ");
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    Ok(answer.trim().eq_ignore_ascii_case("yes"))
+}
