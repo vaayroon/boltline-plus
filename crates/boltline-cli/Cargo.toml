@@ -11,6 +11,7 @@ name = "boltline"
 path = "src/main.rs"
 
 [dependencies]
+hidpp.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 tracing.workspace = true

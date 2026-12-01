@@ -9,6 +9,8 @@ rust-version = "1.85"
 repository = "https://github.com/vaayroon/boltline-plus"
 
 [workspace.dependencies]
+hidpp = { path = "crates/hidpp" }
+hidapi = "2.6"
 thiserror = "2.0"
 anyhow = "1.0"
 tracing = "0.1"

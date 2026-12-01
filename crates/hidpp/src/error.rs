@@ -2,6 +2,26 @@
 
 use crate::message::ReportKind;
 
+/// Top-level error returned by the library.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("HID transport error: {0}")]
+    Transport(#[source] Box<dyn std::error::Error + Send + Sync>),
+    #[error(transparent)]
+    Protocol(#[from] ProtocolError),
+    #[error(transparent)]
+    Decode(#[from] DecodeError),
+    #[error("no reply within {0:?}")]
+    Timeout(std::time::Duration),
+}
+
+impl Error {
+    /// Wraps a platform transport error.
+    pub fn transport(err: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self::Transport(Box::new(err))
+    }
+}
+
 /// A raw report could not be decoded, or a message could not be built.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DecodeError {

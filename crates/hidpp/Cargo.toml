@@ -8,3 +8,9 @@ repository.workspace = true
 
 [dependencies]
 thiserror.workspace = true
+tracing.workspace = true
+hidapi = { workspace = true, optional = true }
+
+[features]
+default = ["hidapi"]
+hidapi = ["dep:hidapi"]

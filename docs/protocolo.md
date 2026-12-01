@@ -9,8 +9,8 @@ references for understanding only, no code copied) and real device replies.
 | Device | Connection | Notes |
 |---|---|---|
 | Logi Bolt receiver | USB `046d:c548` | Linux driver: `hid-generic` (no `logitech-dj` split) |
-| MX Keys S | Bolt | |
-| MX Master 3S | Bolt | |
+| MX Keys S | Bolt slot 1 | wpid `B378`, HID++ 4.5 |
+| MX Master 3S | Bolt slot 3 | wpid `B034`, HID++ 4.5 |
 
 On Linux the Bolt receiver exposes four HID interfaces. Only interface 2
 (usage page `0xFF00`, report IDs `0x10`/`0x11`) carries HID++. With
@@ -51,3 +51,83 @@ addressed through the receiver node by device index.
 | 0x0A | request unavailable | |
 | 0x0B | invalid param value | |
 | 0x0C | wrong PIN code | |
+
+## Linux enumeration quirk
+
+`hidapi` (hidraw backend) reports the receiver HID++ node once per
+top-level usage of its report descriptor, so `/dev/hidraw3` appears twice.
+Enumeration must deduplicate by path.
+
+## Receiver registers (HID++ 1.0)
+
+Requests go to device index `0xFF`. Sub-ID `0x81` reads a short register,
+`0x83` reads a long register. The request is a short report; extra request
+parameters go in the 3 parameter bytes. Replies echo sub-ID and address.
+
+### `0x02` connection state (short)
+
+Reply params `[0x00, connected_count, 0x00]`. Observed: `00 02 00` with
+keyboard and mouse connected.
+
+### `0x00` notification flags (short)
+
+Observed reply `00 01 00`.
+
+### `0xF1` firmware info
+
+Short read with no parameters fails with `InvalidAddress` on the Bolt
+receiver. Not needed yet.
+
+### `0xB5` receiver info (long), Bolt layout
+
+Request params: `[sub_register, ...]`.
+
+**Pairing information**: sub-register `0x50 + slot` (`slot` = 1..6).
+
+```
+params: 5N KK WL WH S0 S1 S2 S3 .. .. .. .. ..
+        |  |  |     +-- serial (4 bytes, displayed as hex in order)
+        |  |  +-------- wireless product ID, little endian
+        |  +----------- device kind in low nibble (1 keyboard, 2 mouse)
+        +-------------- echo of sub-register
+```
+
+Real replies:
+
+| slot | params | meaning |
+|---|---|---|
+| 1 | `51 01 78b3 8870d316 01 01 80 14 01 000000` | keyboard, wpid `B378`, serial `8870D316` |
+| 3 | `53 02 34b0 2316ab08 01 03 02 0a 01 000000` | mouse, wpid `B034`, serial `2316AB08` |
+
+Bytes 8..12 are not decoded yet. An empty slot answers with HID++ 1.0 error
+`UnknownDevice` (`0x08`).
+
+**Device name**: sub-register `0x60 + slot`, second request byte = chunk
+number starting at 1.
+
+- Chunk 1 reply: `[0x6N, 0x01, total_len, name bytes (13)...]`.
+- Chunk n > 1 reply: `[0x6N, n, name bytes (14)...]`.
+
+Real replies:
+
+| request | params |
+|---|---|
+| `61 01` | `61 01 09 "MX KEYS S"` |
+| `63 01` | `63 01 0e "MX Master 3S "` |
+| `63 02` | `63 02 "M"` |
+
+The mouse name stored in the receiver is 14 bytes: `MX Master 3S M`.
+
+## Root feature ping (HID++ 2.0)
+
+`getProtocolVersion` is function 1 of the root feature (always index `0x00`):
+request params `[0, 0, ping_byte]`, reply params `[major, minor, ping_byte]`.
+
+| target | reply |
+|---|---|
+| slot 1, slot 3 | `04 05 5a`: HID++ 4.5 |
+| empty slot (2, 4, 5, 6) | HID++ 1.0 error `ResourceError` (`0x09`), sub-ID `0x00`, address `0x1A` |
+| receiver (`0xFF`) | HID++ 1.0 error `InvalidSubId` (`0x01`): the receiver only speaks HID++ 1.0 |
+
+A device that is asleep may miss the first ping (no reply within 500 ms)
+and answer the next one, so pings are retried once on timeout.
