@@ -139,12 +139,17 @@ fn list() -> anyhow::Result<()> {
             } => {
                 let kind =
                     kind.map_or("Unknown receiver".to_owned(), |k| format!("{k:?} receiver"));
+                let online = devices
+                    .iter()
+                    .filter(|d| matches!(d.presence, Presence::Online(_)))
+                    .count();
+                tracing::debug!(?connected, "receiver register 0x02 count");
                 println!(
-                    "{kind} {:04x}:{:04x} at {} ({} connected)",
+                    "{kind} {:04x}:{:04x} at {} ({online}/{} devices online)",
                     interface.vendor_id,
                     interface.product_id,
                     interface.path(),
-                    connected.map_or("?".into(), |c| c.to_string())
+                    devices.len()
                 );
                 for d in devices {
                     number += 1;

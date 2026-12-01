@@ -66,8 +66,10 @@ parameters go in the 3 parameter bytes. Replies echo sub-ID and address.
 
 ### `0x02` connection state (short)
 
-Reply params `[0x00, connected_count, 0x00]`. Observed: `00 02 00` with
-keyboard and mouse connected.
+Reply params `[0x00, count, 0x00]`. Observed `00 02 00` both with keyboard
+and mouse connected **and** with both switched away to another host, so the
+count does not reflect live connections (it likely counts paired devices).
+`boltline` derives the online count from pings instead.
 
 ### `0x00` notification flags (short)
 
@@ -210,3 +212,14 @@ the current host immediately, so `boltline` does not wait for a reply.
 Safety rule implemented in `hidpp::switch::plan`: a switch is refused unless
 every target device reports, through Hosts Info, that the target channel is
 paired. If any device cannot be verified, nothing is switched.
+
+### Real switch tests
+
+1. Channel 2 paired but host B powered off: `setCurrentHost(1)` sent to both
+   devices without error; 3 s later both were online again on channel 1.
+2. Host B powered with receiver B: same command; both devices went offline
+   on receiver A (checked at 2 s, 5 s and 10 s).
+
+Since the request bytes were identical, test 1 most likely also switched and
+the firmware fell back to channel 1 when no host answered on channel 2.
+This fallback is inferred, not confirmed.
