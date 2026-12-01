@@ -1,0 +1,24 @@
+# Feature: hidpp-base (phases 1 and 2)
+Objective: HID++ base library + `boltline` CLI (list, features, switch). Branch: `feat/hidpp-base`.
+Delivery: ask-on-risk. Test runner: `cargo test --workspace`.
+
+## Specs
+- S1: Cargo workspace with at least two crates: protocol library (`hidpp`) reusable by a future daemon/GUI, and the CLI. Rust stable. "La librería y la CLI deben compilar y funcionar en Linux y en Windows. Lo específico de cada sistema (hidraw, reglas udev, APIs de Windows) va aislado detrás de módulos con `cfg`."
+- S2: "Tests unitarios para la codificación/decodificación de mensajes HID++, sin necesidad de hardware. CI que compile en Linux y Windows."
+- S3: "Comunicación HID con el crate `hidapi` (backend hidraw en Linux)". "En Linux, proporciona una regla udev para acceder sin root."
+- S4: "detectar receptores Bolt y dispositivos conectados (por Bolt y por Bluetooth), leer nombre, batería, canal actual y la lista de funciones HID++ 2.0 que soporta cada dispositivo." "Descubre las funciones de cada dispositivo con la función raíz y el feature set de HID++ 2.0; no asumas índices de funciones fijos."
+- S5: "`<nombre> list` → receptores, dispositivos, batería, canal actual"; "`<nombre> features <dispositivo>` → funciones HID++ soportadas". Binary name: `boltline`.
+- S6: "`<nombre> switch <canal>` → cambia ambos dispositivos de canal" via HID++ "Change Host". "Nunca cambies a un canal que no tenga un host emparejado."
+- S7: "Manejo de errores claro (thiserror/anyhow) y logging (tracing)."
+- S8: "Documenta en `docs/protocolo.md` lo que aprendas del protocolo (mensajes, funciones, respuestas reales de mis dispositivos)."
+
+## Tasks
+- [x] T1 (S1, S2, S7) workspace, CI, HID++ message codec + unit tests — inline — commit: see L3
+- [ ] T2 (S3, S4, S8) hidapi transport, udev rule, receiver/device discovery (HID++ 1.0) — inline
+- [ ] T3 (S4, S5, S8) HID++ 2.0 root/feature set, name, battery, current host; `list`, `features` — inline
+- [ ] T4 (S6, S8) `switch` with paired-host check (HostsInfo 0x1815); user confirmation before real test — inline
+
+## Log
+- L1 (2026-12-01): "Lee el CLAUDE.md y empezamos con el desarrollo de este proyecto como me digas." Requirements: CLAUDE.md phases 1-2.
+- L2 (2026-12-01): System exploration: Bolt receiver 046d:c548, HID++ interface = interface 2 (hidraw3), kernel driver hid-generic (no logitech-dj split; address devices by index), session X11/qtile (not Wayland). Plan approved. Logitune purged by user ("logitune eliminado purgeado y apruebo el plan").
+- L3 (2026-12-01): T1 done. `cargo test --workspace`: 13 passed; `cargo clippy --workspace --all-targets -D warnings`: clean; `cargo fmt --check`: clean. RED not observed separately (tests and codec written in the same step). Windows CI not run yet (needs push). Next: T2 transport + udev rule + discovery.

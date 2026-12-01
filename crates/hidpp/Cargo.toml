@@ -1,0 +1,10 @@
+[package]
+name = "hidpp"
+description = "Logitech HID++ protocol library (receivers, devices, features)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+thiserror.workspace = true
