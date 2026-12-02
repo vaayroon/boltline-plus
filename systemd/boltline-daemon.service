@@ -1,0 +1,14 @@
+[Unit]
+Description=BoltLine+ Easy-Switch sync (keeps Logitech devices on the same host)
+Documentation=https://github.com/vaayroon/boltline-plus
+
+[Service]
+Type=exec
+ExecStart=%h/.cargo/bin/boltline daemon
+# Exits on HID errors (receiver unplugged or re-enumerated) or when no
+# receiver with two paired devices is present; restart and rediscover.
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
