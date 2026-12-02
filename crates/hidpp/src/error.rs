@@ -15,6 +15,8 @@ pub enum Error {
     Timeout(std::time::Duration),
     #[error("device does not support HID++ feature {0:#06x}")]
     UnsupportedFeature(u16),
+    #[error("nothing to watch: no receiver with devices to keep in sync")]
+    NothingToWatch,
 }
 
 impl Error {

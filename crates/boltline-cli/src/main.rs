@@ -348,37 +348,75 @@ fn confirm(channel: u8) -> anyhow::Result<bool> {
 
 /// Wait between discovery attempts while no suitable receiver is present.
 const DAEMON_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long the daemon waits on one receiver before polling the next.
+const POLL_SLICE: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Prints a status line only when it differs from the previous one, so a
+/// condition that persists across retries is reported once.
+#[derive(Default)]
+struct Notice {
+    last: Option<String>,
+}
+
+impl Notice {
+    /// Returns `message` if it should be printed now.
+    fn update(&mut self, message: String) -> Option<String> {
+        if self.last.as_ref() == Some(&message) {
+            return None;
+        }
+        self.last = Some(message.clone());
+        Some(message)
+    }
+
+    fn clear(&mut self) {
+        self.last = None;
+    }
+}
 
 fn daemon(dry_run: bool) -> anyhow::Result<()> {
     let mut backend = backend()?;
-    let mut waiting = false;
+    let mut status = Notice::default();
+    let mut refresh_error = Notice::default();
     loop {
-        let mut followers = followers(&backend, dry_run);
+        let (mut followers, problems) = discover_followers(&backend, dry_run);
         if followers.is_empty() {
-            if !waiting {
-                println!("Waiting for a receiver with two or more paired devices...");
-                waiting = true;
+            let message = if problems.is_empty() {
+                "Waiting for a receiver with two or more paired devices...".to_owned()
+            } else {
+                format!(
+                    "Cannot open receiver: {} (check the udev rule, see udev/README.md). Retrying.",
+                    problems.join("; ")
+                )
+            };
+            if let Some(m) = status.update(message) {
+                println!("{m}");
             }
         } else {
-            waiting = false;
-            let err = watch(
-                &mut followers,
-                std::time::Duration::from_millis(100),
-                print_event,
-            );
+            status.clear();
+            let err = watch(&mut followers, POLL_SLICE, print_event);
             println!("Receiver lost ({err}); looking for it again.");
         }
         drop(followers);
         std::thread::sleep(DAEMON_RETRY);
-        if let Err(e) = backend.refresh() {
-            tracing::warn!(error = %e, "cannot refresh the HID device list");
+        match backend.refresh() {
+            Ok(()) => refresh_error.clear(),
+            Err(e) => {
+                if let Some(m) = refresh_error.update(e.to_string()) {
+                    tracing::warn!(error = %m, "cannot refresh the HID device list");
+                }
+            }
         }
     }
 }
 
-/// One follower per receiver with two or more paired devices.
-fn followers(backend: &HidBackend, dry_run: bool) -> Vec<Follower<HidapiTransport>> {
+/// One follower per receiver with two or more paired devices, plus the
+/// receivers that could not be opened.
+fn discover_followers(
+    backend: &HidBackend,
+    dry_run: bool,
+) -> (Vec<Follower<HidapiTransport>>, Vec<String>) {
     let mut out = Vec::new();
+    let mut problems = Vec::new();
     for node in discover(backend) {
         let Node::Receiver {
             interface, devices, ..
@@ -405,7 +443,7 @@ fn followers(backend: &HidBackend, dry_run: bool) -> Vec<Follower<HidapiTranspor
         let transport = match backend.open(&interface) {
             Ok(t) => t,
             Err(e) => {
-                tracing::warn!(path = %interface.path(), error = %e, "cannot open receiver");
+                problems.push(format!("{}: {e}", interface.path()));
                 continue;
             }
         };
@@ -421,7 +459,7 @@ fn followers(backend: &HidBackend, dry_run: bool) -> Vec<Follower<HidapiTranspor
         );
         out.push(Follower::new(Channel::new(transport), tracked, dry_run));
     }
-    out
+    (out, problems)
 }
 
 fn print_event(event: &Event) {
@@ -450,5 +488,26 @@ fn print_event(event: &Event) {
         }
         Event::NothingToFollow => println!("No other device to move."),
         Event::Refused(e) => println!("Not following: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Notice;
+
+    #[test]
+    fn notice_reports_a_persisting_condition_once() {
+        let mut n = Notice::default();
+        assert_eq!(n.update("waiting".into()).as_deref(), Some("waiting"));
+        assert_eq!(n.update("waiting".into()), None);
+        assert_eq!(
+            n.update("cannot open".into()).as_deref(),
+            Some("cannot open")
+        );
+        n.clear();
+        assert_eq!(
+            n.update("cannot open".into()).as_deref(),
+            Some("cannot open")
+        );
     }
 }
