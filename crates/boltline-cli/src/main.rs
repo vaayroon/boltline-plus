@@ -7,6 +7,7 @@ use hidpp::device::{Battery, ChargingStatus, Device, HostInfo, Presence};
 use hidpp::discovery::{DeviceDetails, DeviceEntry, Node, devices, discover};
 use hidpp::feature;
 use hidpp::switch::{SwitchCandidate, plan};
+use hidpp::sync::{Event, Follower, TrackedDevice};
 use hidpp::transport::hidapi::HidBackend;
 use tracing_subscriber::EnvFilter;
 
@@ -48,6 +49,16 @@ enum Command {
         #[arg(short, long)]
         yes: bool,
     },
+    /// Keep devices together: when one device changes channel with its
+    /// Easy-Switch key, move the other devices on the same receiver too.
+    ///
+    /// A device follows only if every other device confirms that the target
+    /// channel has a paired host. Runs until interrupted (Ctrl+C).
+    Daemon {
+        /// Report what would be switched without switching.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 fn init_tracing(verbose: u8) {
@@ -75,6 +86,7 @@ fn main() -> anyhow::Result<()> {
             dry_run,
             yes,
         } => switch(channel, dry_run, yes),
+        Command::Daemon { dry_run } => daemon(dry_run),
     }
 }
 
@@ -331,4 +343,85 @@ fn confirm(channel: u8) -> anyhow::Result<bool> {
     let mut answer = String::new();
     std::io::stdin().read_line(&mut answer)?;
     Ok(answer.trim().eq_ignore_ascii_case("yes"))
+}
+
+fn daemon(dry_run: bool) -> anyhow::Result<()> {
+    let backend = backend()?;
+    let mut followers = Vec::new();
+    for node in discover(&backend) {
+        let Node::Receiver {
+            interface, devices, ..
+        } = node
+        else {
+            continue;
+        };
+        if devices.len() < 2 {
+            continue;
+        }
+        let tracked: Vec<TrackedDevice> = devices
+            .iter()
+            .map(|d| TrackedDevice {
+                index: d.pairing.slot,
+                name: d
+                    .details
+                    .as_ref()
+                    .and_then(|x| x.name.clone())
+                    .or_else(|| d.pairing.name.clone())
+                    .unwrap_or_else(|| format!("slot {}", d.pairing.slot)),
+                online: matches!(d.presence, Presence::Online(_)),
+            })
+            .collect();
+        println!(
+            "Watching {} ({}){}",
+            interface.path(),
+            tracked
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            if dry_run { " [dry run]" } else { "" }
+        );
+        let channel = Channel::new(backend.open(&interface)?);
+        followers.push(Follower::new(channel, tracked, dry_run));
+    }
+    if followers.is_empty() {
+        bail!("no receiver with two or more paired devices found");
+    }
+    let slice = std::time::Duration::from_millis(100);
+    loop {
+        for f in &mut followers {
+            for event in f.poll(slice)? {
+                print_event(&event);
+            }
+        }
+    }
+}
+
+fn print_event(event: &Event) {
+    match event {
+        Event::Connection { device, link_up } => {
+            let state = if *link_up {
+                "connected"
+            } else {
+                "disconnected"
+            };
+            println!("{device}: {state}");
+        }
+        Event::HostChange { device, target } => {
+            println!("{device}: Easy-Switch to channel {}", target + 1);
+        }
+        Event::Followed { moves, dry_run } => {
+            for m in moves {
+                let verb = if *dry_run { "would follow" } else { "follows" };
+                println!(
+                    "{}: {verb}, channel {} -> {}",
+                    m.device,
+                    m.from + 1,
+                    m.to + 1
+                );
+            }
+        }
+        Event::NothingToFollow => println!("No other device to move."),
+        Event::Refused(e) => println!("Not following: {e}"),
+    }
 }

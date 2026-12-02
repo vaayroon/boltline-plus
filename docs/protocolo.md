@@ -223,3 +223,41 @@ paired. If any device cannot be verified, nothing is switched.
 Since the request bytes were identical, test 1 most likely also switched and
 the firmware fell back to channel 1 when no host answered on channel 2.
 This fallback is inferred, not confirmed.
+
+## Notifications on an Easy-Switch key press
+
+Passive capture on receiver A (nothing sent), host B powered off, Easy-Switch
+key 2 pressed on the MX Keys S (slot 1, Change Host at feature index `0x0a`):
+
+| Time | Report | Meaning |
+|---|---|---|
+| 46.315 | `11 01 0a 00 00 01` | Change Host event: function 0, sw_id 0, target host `01` (channel 2, 0-based) |
+| 46.352 | `10 01 41 10 41 78 b3` | HID++ 1.0 connection notification: link lost (bit `0x40` of first parameter), wpid `B378` |
+| 75.227 | `10 01 41 10 01 78 b3` | Connection notification: link up |
+| 75.236 | `11 01 04 00 01 01 01` | `0x1d4b` Wireless Device Status event (index `0x04`) |
+| 75.243 | `11 01 08 00 64 08` | Unified Battery event: 100 %, discharging |
+| 75.251 | `11 01 0e 00 01` | `0x4220` Lock Key State event |
+
+Findings:
+
+- The Change Host event (`11 <slot> <Change Host index> 00 00 <target>`)
+  arrives about 37 ms **before** the device drops, so the host it leaves can
+  react. Only the second parameter (target) is understood; the first was `00`.
+- Connection notification layout: `10 <slot> 41 <address> <flags> <wpid lo> <wpid hi>`.
+  The address byte was `10` in both reports (meaning unknown).
+- With host B off, the keyboard did **not** come back to channel 1 on its own
+  (the user pressed key 1 after 29 s). After a software `setCurrentHost` with
+  host B off, the devices did come back in about 3 s (see above). Cause unknown.
+
+`hidpp::notification` parses both messages. `Channel` keeps unrelated
+messages that arrive while it waits for a reply, so a notification is not
+lost when it arrives during a request.
+
+### Easy-Switch sync (`boltline daemon`), real test
+
+Host B on. Easy-Switch 2 pressed on the keyboard with the daemon running:
+the daemon saw the Change Host event, checked the mouse (channel 2 paired)
+and sent it `setCurrentHost(1)`. Both devices disconnected from receiver A
+and worked on host B. The mouse did **not** emit a Change Host event after
+the software switch, so there is no echo between devices. Pressing
+Easy-Switch 1 on both devices brought them back.

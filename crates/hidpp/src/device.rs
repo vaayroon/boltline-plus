@@ -141,6 +141,25 @@ impl<'a, T: Transport> Device<'a, T> {
         }
     }
 
+    /// Like [`Device::new`], reusing feature indexes resolved earlier (see
+    /// [`Device::into_features`]).
+    pub fn with_features(
+        channel: &'a mut Channel<T>,
+        index: u8,
+        features: HashMap<u16, Option<u8>>,
+    ) -> Self {
+        Self {
+            channel,
+            index,
+            features,
+        }
+    }
+
+    /// Returns the feature indexes resolved so far.
+    pub fn into_features(self) -> HashMap<u16, Option<u8>> {
+        self.features
+    }
+
     /// Device index used to address this device.
     pub fn index(&self) -> u8 {
         self.index
