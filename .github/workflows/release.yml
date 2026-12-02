@@ -48,13 +48,18 @@ jobs:
         with:
           name: deb
           path: dist
-      # Safe to re-run: reuses the draft if an earlier attempt created it.
+      # Safe to re-run: reuses the draft if an earlier attempt created it,
+      # but never replaces the assets of a published release.
       - name: Create or update draft release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+          if draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2>/dev/null); then
+            if [ "$draft" != "true" ]; then
+              echo "release $GITHUB_REF_NAME is already published; not replacing its assets" >&2
+              exit 1
+            fi
             gh release upload "$GITHUB_REF_NAME" dist/*.deb --clobber
           else
             gh release create "$GITHUB_REF_NAME" dist/*.deb --draft --generate-notes --title "BoltLine+ $GITHUB_REF_NAME"
