@@ -12,7 +12,7 @@ Delivery: ask-on-risk. Test runner: `cargo test --workspace`.
 
 ## Tasks
 - [x] T1 (S4) notification parsing + channel keeps unrelated messages for later reads; document capture — inline — commit 18a242e
-- [x] T2 (S1, S2, S5) `sync::Follower`: tracks devices, reacts to Change Host events, plans and sends moves — inline — commit (next)
+- [x] T2 (S1, S2, S5) `sync::Follower`: tracks devices, reacts to Change Host events, plans and sends moves — inline — commit c36d521
 - [ ] T3 (S1, S3, S5) `boltline daemon [--dry-run]`, help/docs, remove temporary listen example; real test after confirmation — inline
 
 ## Log
@@ -21,3 +21,4 @@ Delivery: ask-on-risk. Test runner: `cargo test --workspace`.
 - L3 (2026-12-02): Branch created from main; cherry-picked the unpushed hidpp-base log commit (L11) as a2ed172.
 - L4 (2026-12-02): T1 done. RED observed (2 parser tests failed on stubs; channel tests failed to compile), then GREEN: `cargo test -p hidpp` 47 passed; clippy -D warnings clean; fmt clean. Removed temporary crates/hidpp/examples/listen.rs. Risk: none (Channel::request now keeps unrelated messages in a 64-entry queue instead of dropping them; replies unchanged).
 - L5 (2026-12-02): T2 done. RED: 4 of 6 sync tests failed on a stub follow(); GREEN after implementing it (one fixture fix: setCurrentHost is sent as a short report). `cargo test --workspace` 53 passed; clippy clean; fmt clean. Follower: resolves Change Host per online device at start and on link-up; on a Change Host event reads host info + Hosts Info of every other device, skips devices that do not answer (away), runs switch::plan, sends setCurrentHost unless dry-run. Added Device::with_features/into_features to keep feature caches. Risk: none (new module; Device additions are new methods).
+- L6 (2026-12-02): T3 code done: `boltline daemon [--dry-run]` (one Follower per receiver with 2+ paired devices, polled round-robin every 100 ms; prints events). Help text checked. clippy/fmt clean, 53 tests pass. Differential check: `boltline list` output identical between base a2ed172 and this branch (both devices reported offline at that moment on both builds, so not a regression). Pending: dry-run test on hardware, then a real test after user confirmation (S3). Risk: none (new subcommand).
