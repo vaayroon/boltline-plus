@@ -127,6 +127,8 @@ pub(crate) mod tests {
     pub(crate) struct MockTransport {
         pub written: Vec<Vec<u8>>,
         pub reads: VecDeque<Vec<u8>>,
+        /// When set, reading fails once `reads` is empty (device unplugged).
+        pub fail_when_empty: bool,
     }
 
     impl Transport for MockTransport {
@@ -140,6 +142,9 @@ pub(crate) mod tests {
                 Some(r) => {
                     buf[..r.len()].copy_from_slice(&r);
                     Ok(r.len())
+                }
+                None if self.fail_when_empty => {
+                    Err(Error::transport(std::io::Error::other("device unplugged")))
                 }
                 None => Ok(0),
             }

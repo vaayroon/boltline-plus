@@ -6,7 +6,7 @@
 //! unless all other online devices confirm the target host is paired.
 
 use std::collections::{BTreeMap, HashMap};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::channel::Channel;
 use crate::device::Device;
@@ -55,9 +55,15 @@ pub enum Event {
     Refused(SwitchError),
 }
 
+/// After a failed Change Host lookup, wait this long before trying again
+/// on the device's next report (link-up always retries).
+const PREPARE_RETRY: Duration = Duration::from_secs(5);
+
 struct State {
     name: String,
     features: HashMap<u16, Option<u8>>,
+    /// Set after a failed lookup: no new attempt from reports before this.
+    retry_after: Option<Instant>,
 }
 
 /// Watches one HID++ interface and makes devices follow each other.
@@ -81,6 +87,7 @@ impl<T: Transport> Follower<T> {
                         State {
                             name: d.name.clone(),
                             features: HashMap::new(),
+                            retry_after: None,
                         },
                     )
                 })
@@ -112,6 +119,12 @@ impl<T: Transport> Follower<T> {
                 link_up: c.link_up,
             }]);
         }
+        if self.change_host_index(index).is_none() && self.may_retry(index) {
+            // Connected before this follower started listening (its link-up
+            // notification was missed): prepare it on its first message.
+            // Unsupported devices hit the feature cache, not the device.
+            self.prepare(index);
+        }
         let Some(change) = self
             .change_host_index(index)
             .and_then(|fi| parse_host_change(&msg, fi))
@@ -137,9 +150,23 @@ impl<T: Transport> Follower<T> {
     /// Resolves the Change Host feature index so events can be recognised.
     fn prepare(&mut self, index: u8) {
         let result = self.with_device(index, |d| d.feature_index(id::CHANGE_HOST));
-        if let Err(e) = result {
-            tracing::warn!(index, error = %e, "cannot resolve Change Host");
+        let retry_after = match result {
+            Ok(_) => None,
+            Err(e) => {
+                tracing::warn!(index, error = %e, "cannot resolve Change Host");
+                Some(Instant::now() + PREPARE_RETRY)
+            }
+        };
+        if let Some(state) = self.devices.get_mut(&index) {
+            state.retry_after = retry_after;
         }
+    }
+
+    fn may_retry(&self, index: u8) -> bool {
+        self.devices
+            .get(&index)
+            .and_then(|s| s.retry_after)
+            .is_none_or(|t| Instant::now() >= t)
     }
 
     fn with_device<R>(
@@ -221,6 +248,28 @@ impl<T: Transport> Follower<T> {
         Event::Followed {
             moves,
             dry_run: self.dry_run,
+        }
+    }
+}
+
+/// Polls every follower in turn, `slice` at a time, passing each event to
+/// `on_event`, until one of them fails (for example because its receiver
+/// was unplugged). Returns that error so the caller can rediscover.
+/// Returns [`Error::NothingToWatch`] at once when `followers` is empty.
+pub fn watch<T: Transport>(
+    followers: &mut [Follower<T>],
+    slice: Duration,
+    mut on_event: impl FnMut(&Event),
+) -> Error {
+    if followers.is_empty() {
+        return Error::NothingToWatch;
+    }
+    loop {
+        for f in followers.iter_mut() {
+            match f.poll(slice) {
+                Ok(events) => events.iter().for_each(&mut on_event),
+                Err(e) => return e,
+            }
         }
     }
 }
@@ -430,6 +479,104 @@ mod tests {
             written(&f).last().unwrap(),
             &set_current_host(KEYBOARD, 0x0a, 1)
         );
+    }
+
+    #[test]
+    fn watch_reports_events_until_the_receiver_fails() {
+        let mut mock = MockTransport::default();
+        startup(&mut mock);
+        mock.reads
+            .push_back(vec![0x10, MOUSE, 0x41, 0x10, 0x41, 0x34, 0xb0]);
+        mock.fail_when_empty = true;
+        let mut followers = [follower(mock, true, false)];
+        let mut seen = Vec::new();
+
+        let err = watch(&mut followers, Duration::from_millis(20), |e| {
+            seen.push(e.clone())
+        });
+
+        assert!(matches!(err, Error::Transport(_)), "got {err:?}");
+        assert_eq!(
+            seen,
+            vec![Event::Connection {
+                device: "MX Master 3S".into(),
+                link_up: false
+            }]
+        );
+    }
+
+    #[test]
+    fn device_already_connected_before_watching_is_prepared_on_first_message() {
+        let mut mock = MockTransport::default();
+        // Discovery saw the mouse offline; its link-up came before the
+        // receiver was opened, so the follower never saw it.
+        mock.reads
+            .push_back(long(&[0x11, KEYBOARD, 0x00, 0x0a, 0x0a]));
+        // First mouse report: a battery event. The follower resolves Change
+        // Host for the mouse.
+        mock.reads
+            .push_back(long(&[0x11, MOUSE, 0x08, 0x00, 0x5f, 0x08]));
+        mock.reads
+            .push_back(long(&[0x11, MOUSE, 0x00, 0x0a, MOUSE_CH]));
+        // The mouse leaves for host 1; the keyboard follows.
+        mock.reads
+            .push_back(long(&[0x11, MOUSE, MOUSE_CH, 0x00, 0x00, 0x01]));
+        mock.reads
+            .push_back(long(&[0x11, KEYBOARD, 0x0a, 0x0a, 0x03, 0x00]));
+        mock.reads
+            .push_back(long(&[0x11, KEYBOARD, 0x0a, 0x0a, 0x03, 0x00]));
+        mock.reads
+            .push_back(long(&[0x11, KEYBOARD, 0x00, 0x0a, 0x0b]));
+        for host in 0..3u8 {
+            mock.reads.push_back(long(&[
+                0x11,
+                KEYBOARD,
+                0x0b,
+                0x1a,
+                host,
+                (host < 2) as u8,
+                0x05,
+            ]));
+        }
+        let mut f = follower(mock, false, false);
+
+        assert!(f.poll(Duration::from_millis(20)).unwrap().is_empty());
+        let events = f.poll(Duration::from_millis(20)).unwrap();
+
+        assert!(
+            matches!(events.get(1), Some(Event::Followed { moves, .. }) if moves[0].device == "MX Keys S"),
+            "got {events:?}"
+        );
+    }
+
+    #[test]
+    fn watch_returns_at_once_without_followers() {
+        let mut followers: [Follower<MockTransport>; 0] = [];
+        let err = watch(&mut followers, Duration::from_millis(20), |_| {});
+        assert!(matches!(err, Error::NothingToWatch), "got {err:?}");
+    }
+
+    #[test]
+    fn failed_preparation_is_not_retried_on_every_message() {
+        let mut mock = MockTransport::default();
+        mock.reads
+            .push_back(long(&[0x11, KEYBOARD, 0x00, 0x0a, 0x0a]));
+        // Mouse battery event; its Change Host lookup fails.
+        mock.reads
+            .push_back(long(&[0x11, MOUSE, 0x08, 0x00, 0x5f, 0x08]));
+        mock.reads
+            .push_back(long(&[0x11, MOUSE, 0xff, 0x00, 0x0a, 0x05]));
+        // Another mouse event right after: no new request.
+        mock.reads
+            .push_back(long(&[0x11, MOUSE, 0x08, 0x00, 0x5e, 0x08]));
+        let mut f = follower(mock, false, false);
+
+        f.poll(Duration::from_millis(20)).unwrap();
+        let after_first = written(&f).len();
+        f.poll(Duration::from_millis(20)).unwrap();
+
+        assert_eq!(after_first, 2, "keyboard + one mouse lookup");
+        assert_eq!(written(&f).len(), after_first, "lookup retried too soon");
     }
 
     #[test]

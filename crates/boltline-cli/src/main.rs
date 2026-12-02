@@ -7,8 +7,8 @@ use hidpp::device::{Battery, ChargingStatus, Device, HostInfo, Presence};
 use hidpp::discovery::{DeviceDetails, DeviceEntry, Node, devices, discover};
 use hidpp::feature;
 use hidpp::switch::{SwitchCandidate, plan};
-use hidpp::sync::{Event, Follower, TrackedDevice};
-use hidpp::transport::hidapi::HidBackend;
+use hidpp::sync::{Event, Follower, TrackedDevice, watch};
+use hidpp::transport::hidapi::{HidBackend, HidapiTransport};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -53,7 +53,8 @@ enum Command {
     /// Easy-Switch key, move the other devices on the same receiver too.
     ///
     /// A device follows only if every other device confirms that the target
-    /// channel has a paired host. Runs until interrupted (Ctrl+C).
+    /// channel has a paired host. Runs until interrupted (Ctrl+C); if the
+    /// receiver is missing or unplugged, it waits and looks for it again.
     Daemon {
         /// Report what would be switched without switching.
         #[arg(long)]
@@ -345,10 +346,78 @@ fn confirm(channel: u8) -> anyhow::Result<bool> {
     Ok(answer.trim().eq_ignore_ascii_case("yes"))
 }
 
+/// Wait between discovery attempts while no suitable receiver is present.
+const DAEMON_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long the daemon waits on one receiver before polling the next.
+const POLL_SLICE: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Prints a status line only when it differs from the previous one, so a
+/// condition that persists across retries is reported once.
+#[derive(Default)]
+struct Notice {
+    last: Option<String>,
+}
+
+impl Notice {
+    /// Returns `message` if it should be printed now.
+    fn update(&mut self, message: String) -> Option<String> {
+        if self.last.as_ref() == Some(&message) {
+            return None;
+        }
+        self.last = Some(message.clone());
+        Some(message)
+    }
+
+    fn clear(&mut self) {
+        self.last = None;
+    }
+}
+
 fn daemon(dry_run: bool) -> anyhow::Result<()> {
-    let backend = backend()?;
-    let mut followers = Vec::new();
-    for node in discover(&backend) {
+    let mut backend = backend()?;
+    let mut status = Notice::default();
+    let mut refresh_error = Notice::default();
+    loop {
+        let (mut followers, problems) = discover_followers(&backend, dry_run);
+        if followers.is_empty() {
+            let message = if problems.is_empty() {
+                "Waiting for a receiver with two or more paired devices...".to_owned()
+            } else {
+                format!(
+                    "Cannot open receiver: {} (check the udev rule, see udev/README.md). Retrying.",
+                    problems.join("; ")
+                )
+            };
+            if let Some(m) = status.update(message) {
+                println!("{m}");
+            }
+        } else {
+            status.clear();
+            let err = watch(&mut followers, POLL_SLICE, print_event);
+            println!("Receiver lost ({err}); looking for it again.");
+        }
+        drop(followers);
+        std::thread::sleep(DAEMON_RETRY);
+        match backend.refresh() {
+            Ok(()) => refresh_error.clear(),
+            Err(e) => {
+                if let Some(m) = refresh_error.update(e.to_string()) {
+                    tracing::warn!(error = %m, "cannot refresh the HID device list");
+                }
+            }
+        }
+    }
+}
+
+/// One follower per receiver with two or more paired devices, plus the
+/// receivers that could not be opened.
+fn discover_followers(
+    backend: &HidBackend,
+    dry_run: bool,
+) -> (Vec<Follower<HidapiTransport>>, Vec<String>) {
+    let mut out = Vec::new();
+    let mut problems = Vec::new();
+    for node in discover(backend) {
         let Node::Receiver {
             interface, devices, ..
         } = node
@@ -371,6 +440,13 @@ fn daemon(dry_run: bool) -> anyhow::Result<()> {
                 online: matches!(d.presence, Presence::Online(_)),
             })
             .collect();
+        let transport = match backend.open(&interface) {
+            Ok(t) => t,
+            Err(e) => {
+                problems.push(format!("{}: {e}", interface.path()));
+                continue;
+            }
+        };
         println!(
             "Watching {} ({}){}",
             interface.path(),
@@ -381,20 +457,9 @@ fn daemon(dry_run: bool) -> anyhow::Result<()> {
                 .join(", "),
             if dry_run { " [dry run]" } else { "" }
         );
-        let channel = Channel::new(backend.open(&interface)?);
-        followers.push(Follower::new(channel, tracked, dry_run));
+        out.push(Follower::new(Channel::new(transport), tracked, dry_run));
     }
-    if followers.is_empty() {
-        bail!("no receiver with two or more paired devices found");
-    }
-    let slice = std::time::Duration::from_millis(100);
-    loop {
-        for f in &mut followers {
-            for event in f.poll(slice)? {
-                print_event(&event);
-            }
-        }
-    }
+    (out, problems)
 }
 
 fn print_event(event: &Event) {
@@ -423,5 +488,26 @@ fn print_event(event: &Event) {
         }
         Event::NothingToFollow => println!("No other device to move."),
         Event::Refused(e) => println!("Not following: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Notice;
+
+    #[test]
+    fn notice_reports_a_persisting_condition_once() {
+        let mut n = Notice::default();
+        assert_eq!(n.update("waiting".into()).as_deref(), Some("waiting"));
+        assert_eq!(n.update("waiting".into()), None);
+        assert_eq!(
+            n.update("cannot open".into()).as_deref(),
+            Some("cannot open")
+        );
+        n.clear();
+        assert_eq!(
+            n.update("cannot open".into()).as_deref(),
+            Some("cannot open")
+        );
     }
 }

@@ -37,3 +37,22 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets
       - run: cargo test --workspace
+
+  deb:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libudev-dev pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deb
+      - run: cargo deb -p boltline-cli
+      - name: Check package contents
+        run: |
+          deb=$(ls target/debian/*.deb)
+          dpkg-deb -c "$deb"
+          for f in usr/bin/boltline usr/lib/udev/rules.d/70-boltline.rules usr/lib/systemd/user/boltline-daemon.service; do
+            dpkg-deb -c "$deb" | grep -q "\./$f\$" || { echo "missing $f"; exit 1; }
+          done

@@ -1,0 +1,18 @@
+[Unit]
+Description=BoltLine+ Easy-Switch sync (keeps Logitech devices on the same host)
+Documentation=https://github.com/vaayroon/boltline-plus
+
+[Service]
+Type=exec
+# Bare name: systemd resolves it in /usr/local/bin, /usr/bin, ...
+ExecStart=boltline daemon
+# The daemon waits for the receiver itself (unplugged, re-enumerated after
+# suspend). Restart only covers unexpected failures, with a delay growing
+# from 10 s to 10 min (systemd >= 254; older versions keep 10 s).
+Restart=on-failure
+RestartSec=10
+RestartSteps=6
+RestartMaxDelaySec=600
+
+[Install]
+WantedBy=default.target
