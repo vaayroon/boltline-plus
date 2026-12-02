@@ -112,6 +112,12 @@ impl<T: Transport> Follower<T> {
                 link_up: c.link_up,
             }]);
         }
+        if self.change_host_index(index).is_none() {
+            // Connected before this follower started listening (its link-up
+            // notification was missed): prepare it on its first message.
+            // Unsupported devices hit the feature cache, not the device.
+            self.prepare(index);
+        }
         let Some(change) = self
             .change_host_index(index)
             .and_then(|fi| parse_host_change(&msg, fi))
@@ -472,6 +478,50 @@ mod tests {
                 device: "MX Master 3S".into(),
                 link_up: false
             }]
+        );
+    }
+
+    #[test]
+    fn device_already_connected_before_watching_is_prepared_on_first_message() {
+        let mut mock = MockTransport::default();
+        // Discovery saw the mouse offline; its link-up came before the
+        // receiver was opened, so the follower never saw it.
+        mock.reads
+            .push_back(long(&[0x11, KEYBOARD, 0x00, 0x0a, 0x0a]));
+        // First mouse report: a battery event. The follower resolves Change
+        // Host for the mouse.
+        mock.reads
+            .push_back(long(&[0x11, MOUSE, 0x08, 0x00, 0x5f, 0x08]));
+        mock.reads
+            .push_back(long(&[0x11, MOUSE, 0x00, 0x0a, MOUSE_CH]));
+        // The mouse leaves for host 1; the keyboard follows.
+        mock.reads
+            .push_back(long(&[0x11, MOUSE, MOUSE_CH, 0x00, 0x00, 0x01]));
+        mock.reads
+            .push_back(long(&[0x11, KEYBOARD, 0x0a, 0x0a, 0x03, 0x00]));
+        mock.reads
+            .push_back(long(&[0x11, KEYBOARD, 0x0a, 0x0a, 0x03, 0x00]));
+        mock.reads
+            .push_back(long(&[0x11, KEYBOARD, 0x00, 0x0a, 0x0b]));
+        for host in 0..3u8 {
+            mock.reads.push_back(long(&[
+                0x11,
+                KEYBOARD,
+                0x0b,
+                0x1a,
+                host,
+                (host < 2) as u8,
+                0x05,
+            ]));
+        }
+        let mut f = follower(mock, false, false);
+
+        assert!(f.poll(Duration::from_millis(20)).unwrap().is_empty());
+        let events = f.poll(Duration::from_millis(20)).unwrap();
+
+        assert!(
+            matches!(events.get(1), Some(Event::Followed { moves, .. }) if moves[0].device == "MX Keys S"),
+            "got {events:?}"
         );
     }
 
