@@ -2,24 +2,28 @@ name: Release
 
 # Pushing a tag such as v0.1.0 builds the .deb and attaches it to a draft
 # GitHub Release. Publishing the draft is a manual step.
+#
+# Third-party actions are pinned to commit SHAs. Only the publish job gets
+# a write token, and it runs no third-party code besides GitHub's own
+# artifact action.
 on:
   push:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  deb:
+  build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: sudo apt-get update && sudo apt-get install -y libudev-dev pkg-config
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: taiki-e/install-action@v2
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
         with:
           tool: cargo-deb
       - name: Check tag matches crate version
@@ -28,7 +32,30 @@ jobs:
           test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME != v$version"; exit 1; }
       - run: cargo test --workspace
       - run: cargo deb -p boltline-cli
-      - name: Create draft release
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: deb
+          path: target/debian/*.deb
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: deb
+          path: dist
+      # Safe to re-run: reuses the draft if an earlier attempt created it.
+      - name: Create or update draft release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" target/debian/*.deb --draft --generate-notes --title "BoltLine+ $GITHUB_REF_NAME"
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/*.deb --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/*.deb --draft --generate-notes --title "BoltLine+ $GITHUB_REF_NAME"
+          fi

@@ -8,8 +8,12 @@ Type=exec
 ExecStart=boltline daemon
 # Exits on HID errors (receiver unplugged or re-enumerated) or when no
 # receiver with two paired devices is present; restart and rediscover.
+# The delay grows from 10 s to 10 min so a missing receiver does not flood
+# the journal.
 Restart=on-failure
 RestartSec=10
+RestartSteps=6
+RestartMaxDelaySec=600
 
 [Install]
 WantedBy=default.target

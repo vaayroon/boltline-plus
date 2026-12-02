@@ -20,7 +20,8 @@ sudo apt install ./boltline_*_amd64.deb
 systemctl --user enable --now boltline-daemon.service   # optional: Easy-Switch sync
 ```
 
-The package installs a udev rule so `boltline` works without root. Unplug
+After an upgrade, run `systemctl --user restart boltline-daemon.service`
+if you enabled it. The package installs a udev rule so `boltline` works without root. Unplug
 and replug the receiver if `boltline list` finds no devices.
 
 ## Build from source

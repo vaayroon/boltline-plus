@@ -36,7 +36,15 @@ systemctl --user status boltline-daemon.service
 journalctl --user -u boltline-daemon.service -f
 ```
 
-The service restarts after 10 s if the receiver is unplugged or not found.
+If the receiver is unplugged or not found, the service restarts after 10 s,
+with the delay growing up to 10 min while it stays missing.
+
+After upgrading `boltline` (package or source), restart the service so it
+runs the new binary:
+
+```sh
+systemctl --user restart boltline-daemon.service
+```
 
 ## Disable
 
