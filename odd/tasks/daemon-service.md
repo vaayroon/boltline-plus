@@ -11,8 +11,8 @@ Delivery: ask-on-risk. Test runner: `cargo test --workspace` (no code change exp
 ## Tasks
 - [x] T1 (S1) systemd user unit + install docs — inline — commit (see log)
 - [x] T2 (S1, S2) install and enable on PC1 after confirmation — inline — no repo change
-- [x] T5 (S4) `.deb` packaging (cargo-deb metadata, maintainer scripts, unit uses system path) + CI job building it — inline — commit (packaging)
-- [ ] T6 (S4) release workflow on `v*` tags (draft GitHub Release with the `.deb`) — inline
+- [x] T5 (S4) `.deb` packaging (cargo-deb metadata, maintainer scripts, unit uses system path) + CI job building it — inline — commit a289ebc
+- [x] T6 (S4) release workflow on `v*` tags (draft GitHub Release with the `.deb`) — inline — commit (release), untested until a tag is pushed
 - [ ] T3 (S1, S3, S4) install the `.deb` and enable the service on PC2 — inline
 - [ ] T4 (S1) end-to-end test: Easy-Switch 2 on one device from PC1, Easy-Switch 1 on one device from PC2 — inline
 
@@ -22,3 +22,4 @@ Delivery: ask-on-risk. Test runner: `cargo test --workspace` (no code change exp
 - L3 (2026-12-02): User: "si, instálalo y actívalo en el PC1". cargo install --locked to ~/.cargo/bin/boltline, unit copied to ~/.config/systemd/user, enabled --now. is-active: active; journal: "Watching /dev/hidraw3 (MX Keys S, MX Master 3S For Mac)".
 - L4 (2026-12-02): Scope change, user: "si, vamos con el .deb". Added S4, T5, T6; T3 now installs the `.deb` on PC2. Delivery item (high-risk item 5: packaging, CI, release).
 - L5 (2026-12-02): T5 done. cargo-deb 3.8.0 builds target/debian/boltline_0.1.0-1_amd64.deb: /usr/bin/boltline, /usr/lib/udev/rules.d/70-boltline.rules, /usr/lib/systemd/user/boltline-daemon.service, doc NOTICE/copyright/README.systemd.md; Depends libc6 (>= 2.38), libudev1. postinst reloads udev rules and triggers hidraw on configure; postrm reloads on remove (sh -n ok). Unit ExecStart is now the bare name `boltline daemon` (systemd resolves /usr/local/bin, /usr/bin). Added root README.md and CI job `deb` that builds and checks contents. Tests 53 passed, clippy/fmt clean. Note: PC1 still runs its earlier copy of the unit from ~/.config (with ~/.cargo/bin path). Risk: item 5 (packaging, CI).
+- L6 (2026-12-02): T6 written: .github/workflows/release.yml on `v*` tags: checks tag == v<crate version>, runs tests, builds the .deb, `gh release create --draft --generate-notes` with the .deb attached (permissions: contents: write). YAML parses; not run yet (needs a tag push, user decision). Risk: item 5 (release).
