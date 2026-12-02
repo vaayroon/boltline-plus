@@ -59,6 +59,12 @@ impl HidBackend {
         })
     }
 
+    /// Re-reads the system device list, so [`Self::enumerate`] sees
+    /// receivers plugged in or re-enumerated since the last call.
+    pub fn refresh(&mut self) -> Result<(), Error> {
+        self.api.refresh_devices().map_err(Error::transport)
+    }
+
     /// Lists Logitech HID++ interfaces (receivers and direct devices).
     ///
     /// On Linux one hidraw node is reported once per top-level usage, so

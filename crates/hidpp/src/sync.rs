@@ -225,6 +225,25 @@ impl<T: Transport> Follower<T> {
     }
 }
 
+/// Polls every follower in turn, `slice` at a time, passing each event to
+/// `on_event`, until one of them fails (for example because its receiver
+/// was unplugged). Returns that error so the caller can rediscover.
+/// `followers` must not be empty.
+pub fn watch<T: Transport>(
+    followers: &mut [Follower<T>],
+    slice: Duration,
+    mut on_event: impl FnMut(&Event),
+) -> Error {
+    loop {
+        for f in followers.iter_mut() {
+            match f.poll(slice) {
+                Ok(events) => events.iter().for_each(&mut on_event),
+                Err(e) => return e,
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -429,6 +448,30 @@ mod tests {
         assert_eq!(
             written(&f).last().unwrap(),
             &set_current_host(KEYBOARD, 0x0a, 1)
+        );
+    }
+
+    #[test]
+    fn watch_reports_events_until_the_receiver_fails() {
+        let mut mock = MockTransport::default();
+        startup(&mut mock);
+        mock.reads
+            .push_back(vec![0x10, MOUSE, 0x41, 0x10, 0x41, 0x34, 0xb0]);
+        mock.fail_when_empty = true;
+        let mut followers = [follower(mock, true, false)];
+        let mut seen = Vec::new();
+
+        let err = watch(&mut followers, Duration::from_millis(20), |e| {
+            seen.push(e.clone())
+        });
+
+        assert!(matches!(err, Error::Transport(_)), "got {err:?}");
+        assert_eq!(
+            seen,
+            vec![Event::Connection {
+                device: "MX Master 3S".into(),
+                link_up: false
+            }]
         );
     }
 

@@ -7,8 +7,8 @@ use hidpp::device::{Battery, ChargingStatus, Device, HostInfo, Presence};
 use hidpp::discovery::{DeviceDetails, DeviceEntry, Node, devices, discover};
 use hidpp::feature;
 use hidpp::switch::{SwitchCandidate, plan};
-use hidpp::sync::{Event, Follower, TrackedDevice};
-use hidpp::transport::hidapi::HidBackend;
+use hidpp::sync::{Event, Follower, TrackedDevice, watch};
+use hidpp::transport::hidapi::{HidBackend, HidapiTransport};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -53,7 +53,8 @@ enum Command {
     /// Easy-Switch key, move the other devices on the same receiver too.
     ///
     /// A device follows only if every other device confirms that the target
-    /// channel has a paired host. Runs until interrupted (Ctrl+C).
+    /// channel has a paired host. Runs until interrupted (Ctrl+C); if the
+    /// receiver is missing or unplugged, it waits and looks for it again.
     Daemon {
         /// Report what would be switched without switching.
         #[arg(long)]
@@ -345,10 +346,40 @@ fn confirm(channel: u8) -> anyhow::Result<bool> {
     Ok(answer.trim().eq_ignore_ascii_case("yes"))
 }
 
+/// Wait between discovery attempts while no suitable receiver is present.
+const DAEMON_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+
 fn daemon(dry_run: bool) -> anyhow::Result<()> {
-    let backend = backend()?;
-    let mut followers = Vec::new();
-    for node in discover(&backend) {
+    let mut backend = backend()?;
+    let mut waiting = false;
+    loop {
+        let mut followers = followers(&backend, dry_run);
+        if followers.is_empty() {
+            if !waiting {
+                println!("Waiting for a receiver with two or more paired devices...");
+                waiting = true;
+            }
+        } else {
+            waiting = false;
+            let err = watch(
+                &mut followers,
+                std::time::Duration::from_millis(100),
+                print_event,
+            );
+            println!("Receiver lost ({err}); looking for it again.");
+        }
+        drop(followers);
+        std::thread::sleep(DAEMON_RETRY);
+        if let Err(e) = backend.refresh() {
+            tracing::warn!(error = %e, "cannot refresh the HID device list");
+        }
+    }
+}
+
+/// One follower per receiver with two or more paired devices.
+fn followers(backend: &HidBackend, dry_run: bool) -> Vec<Follower<HidapiTransport>> {
+    let mut out = Vec::new();
+    for node in discover(backend) {
         let Node::Receiver {
             interface, devices, ..
         } = node
@@ -371,6 +402,13 @@ fn daemon(dry_run: bool) -> anyhow::Result<()> {
                 online: matches!(d.presence, Presence::Online(_)),
             })
             .collect();
+        let transport = match backend.open(&interface) {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::warn!(path = %interface.path(), error = %e, "cannot open receiver");
+                continue;
+            }
+        };
         println!(
             "Watching {} ({}){}",
             interface.path(),
@@ -381,20 +419,9 @@ fn daemon(dry_run: bool) -> anyhow::Result<()> {
                 .join(", "),
             if dry_run { " [dry run]" } else { "" }
         );
-        let channel = Channel::new(backend.open(&interface)?);
-        followers.push(Follower::new(channel, tracked, dry_run));
+        out.push(Follower::new(Channel::new(transport), tracked, dry_run));
     }
-    if followers.is_empty() {
-        bail!("no receiver with two or more paired devices found");
-    }
-    let slice = std::time::Duration::from_millis(100);
-    loop {
-        for f in &mut followers {
-            for event in f.poll(slice)? {
-                print_event(&event);
-            }
-        }
-    }
+    out
 }
 
 fn print_event(event: &Event) {
