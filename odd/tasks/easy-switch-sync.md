@@ -1,0 +1,22 @@
+# Feature: easy-switch-sync (phase 3, first step)
+Objective: `boltline daemon` makes the other devices follow when one device changes host with its Easy-Switch key. Branch: `feat/easy-switch-sync`.
+Delivery: ask-on-risk. Test runner: `cargo test --workspace`.
+
+## Specs
+- S1: Source question from the user: "Porque tengo que pulsar el easy-switch en el teclado y raton, con pulsarlo en uno no es suficiente?" Goal: pressing Easy-Switch on one device moves the others too. CLAUDE.md priority: "cambio de canal Easy-Switch por software".
+- S2: Safety, verbatim from CLAUDE.md: "Nunca cambies a un canal que no tenga un host emparejado." The follower reuses `switch::plan`: if any device cannot confirm the target channel is paired, nothing is switched.
+- S3: Safety, verbatim from CLAUDE.md: "Antes de ejecutar cualquier comando que cambie de canal, desempareje dispositivos o escriba configuración, pídeme confirmación y dime a qué equipo pasará el control y cómo volver al estado anterior." Applies to real daemon tests. The daemon has `--dry-run` (log only).
+- S4: Detection uses the notifications captured on real hardware (docs/protocolo.md): Change Host event `11 <slot> <ChangeHost index> 00 00 <target>` (sw_id 0, target 0-based), sent before the device drops; HID++ 1.0 connection notification sub-ID 0x41 (bit 0x40 of the first parameter = link lost). Notifications must not be lost while the daemon sends requests.
+- S5: Library first: the follow logic lives in `hidpp` (reusable by a future GUI); the CLI only prints events. Linux and Windows build (CI).
+- Assumption: only devices behind the same receiver interface are synchronised in this step (the user's keyboard and mouse share receiver A).
+
+## Tasks
+- [x] T1 (S4) notification parsing + channel keeps unrelated messages for later reads; document capture — inline — commit (this)
+- [ ] T2 (S1, S2, S5) `sync::Follower`: tracks devices, reacts to Change Host events, plans and sends moves — inline
+- [ ] T3 (S1, S3, S5) `boltline daemon [--dry-run]`, help/docs, remove temporary listen example; real test after confirmation — inline
+
+## Log
+- L1 (2026-12-02): User accepted the proposal "arrancar formalmente la fase 3 en una rama nueva, con su documento de feature: el comando `boltline daemon`, que sigue los cambios de canal": "adelante".
+- L2 (2026-12-02): Evidence (2026-12-01 capture, PC2 off, Easy-Switch 2 on MX Keys S): `11 01 0a 00 00 01` at .315, `10 01 41 10 41 78 b3` at .352 (link lost), link up 29 s later `10 01 41 10 01 78 b3`. Open question: the keyboard did not come back on its own after the physical key, while the software switch with PC2 off came back in about 3 s.
+- L3 (2026-12-02): Branch created from main; cherry-picked the unpushed hidpp-base log commit (L11) as a2ed172.
+- L4 (2026-12-02): T1 done. RED observed (2 parser tests failed on stubs; channel tests failed to compile), then GREEN: `cargo test -p hidpp` 47 passed; clippy -D warnings clean; fmt clean. Removed temporary crates/hidpp/examples/listen.rs. Risk: none (Channel::request now keeps unrelated messages in a 64-entry queue instead of dropping them; replies unchanged).

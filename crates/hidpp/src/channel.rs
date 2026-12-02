@@ -1,5 +1,6 @@
 //! Request/reply exchange over a [`Transport`].
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use crate::error::Error;
@@ -9,11 +10,17 @@ use crate::transport::Transport;
 /// Default time to wait for a reply.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Sends HID++ requests and waits for their matching replies, skipping
-/// unrelated reports (notifications, input reports, other replies).
+/// Unrelated HID++ messages kept while waiting for a reply. When full, the
+/// oldest is dropped.
+const MAX_PENDING: usize = 64;
+
+/// Sends HID++ requests and waits for their matching replies. Unrelated
+/// HID++ messages received meanwhile (notifications, other replies) are
+/// kept for [`Channel::next_message`]; non-HID++ reports are skipped.
 pub struct Channel<T> {
     transport: T,
     timeout: Duration,
+    pending: VecDeque<Message>,
 }
 
 impl<T: Transport> Channel<T> {
@@ -21,6 +28,7 @@ impl<T: Transport> Channel<T> {
         Self {
             transport,
             timeout: DEFAULT_TIMEOUT,
+            pending: VecDeque::new(),
         }
     }
 
@@ -62,7 +70,8 @@ impl<T: Transport> Channel<T> {
                 continue;
             };
             if !reply.answers(request) {
-                tracing::trace!(?reply, "skipping unrelated report");
+                tracing::trace!(?reply, "keeping unrelated message");
+                self.keep(reply);
                 continue;
             }
             tracing::debug!(?reply, "reply");
@@ -71,6 +80,37 @@ impl<T: Transport> Channel<T> {
                 None => Ok(reply),
             };
         }
+    }
+
+    /// Returns the next HID++ message: first those kept by
+    /// [`Channel::request`], then new ones read within `timeout`. Returns
+    /// `None` on timeout.
+    pub fn next_message(&mut self, timeout: Duration) -> Result<Option<Message>, Error> {
+        if let Some(m) = self.pending.pop_front() {
+            return Ok(Some(m));
+        }
+        let deadline = Instant::now() + timeout;
+        let mut buf = [0u8; ReportKind::VeryLong.report_len()];
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            let n = self.transport.read_report(&mut buf, remaining)?;
+            if n == 0 {
+                continue;
+            }
+            if let Ok(m) = Message::decode(&buf[..n]) {
+                return Ok(Some(m));
+            }
+        }
+    }
+
+    fn keep(&mut self, message: Message) {
+        if self.pending.len() == MAX_PENDING {
+            self.pending.pop_front();
+        }
+        self.pending.push_back(message);
     }
 }
 
@@ -145,6 +185,36 @@ pub(crate) mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn keeps_unrelated_messages_for_next_message() {
+        let mut mock = MockTransport::default();
+        let event = long(&[0x11, 0x01, 0x0a, 0x00, 0x00, 0x01]);
+        mock.reads.push_back(event.clone());
+        mock.reads
+            .push_back(long(&[0x11, 0x03, 0x00, 0x0A, 0x04, 0x05]));
+        let mut ch = Channel::new(mock).with_timeout(Duration::from_millis(50));
+        let req = Message::feature_request(3, 0, FunctionCall::new(0, 0xA).unwrap(), &[]).unwrap();
+
+        ch.request(&req).unwrap();
+
+        let next = ch.next_message(Duration::from_millis(10)).unwrap();
+        assert_eq!(next, Some(Message::decode(&event).unwrap()));
+        assert_eq!(ch.next_message(Duration::from_millis(10)).unwrap(), None);
+    }
+
+    #[test]
+    fn next_message_skips_non_hidpp_reports() {
+        let mut mock = MockTransport::default();
+        mock.reads.push_back(vec![0x01, 0x02, 0x03]);
+        let event = vec![0x10, 0x01, 0x41, 0x10, 0x41, 0x78, 0xb3];
+        mock.reads.push_back(event.clone());
+        let mut ch = Channel::new(mock);
+
+        let next = ch.next_message(Duration::from_millis(10)).unwrap();
+
+        assert_eq!(next, Some(Message::decode(&event).unwrap()));
     }
 
     #[test]
