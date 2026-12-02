@@ -252,3 +252,12 @@ Findings:
 `hidpp::notification` parses both messages. `Channel` keeps unrelated
 messages that arrive while it waits for a reply, so a notification is not
 lost when it arrives during a request.
+
+### Easy-Switch sync (`boltline daemon`), real test
+
+Host B on. Easy-Switch 2 pressed on the keyboard with the daemon running:
+the daemon saw the Change Host event, checked the mouse (channel 2 paired)
+and sent it `setCurrentHost(1)`. Both devices disconnected from receiver A
+and worked on host B. The mouse did **not** emit a Change Host event after
+the software switch, so there is no echo between devices. Pressing
+Easy-Switch 1 on both devices brought them back.
