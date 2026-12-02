@@ -17,3 +17,24 @@ anyhow.workspace = true
 clap.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[package.metadata.deb]
+name = "boltline"
+maintainer = "B. Kevin Condor Romero <vaayroon@outlook.com>"
+copyright = "2026, B. Kevin Condor Romero and the BoltLine+ contributors"
+license-file = ["../../LICENSE", "0"]
+extended-description = """\
+BoltLine+ manages Logitech HID++ devices (Bolt receivers, Bluetooth): \
+lists devices, battery and Easy-Switch channel, switches channels, and \
+includes a user service that keeps keyboard and mouse on the same host."""
+depends = "$auto"
+section = "utils"
+priority = "optional"
+maintainer-scripts = "../../debian/"
+assets = [
+    ["target/release/boltline", "usr/bin/", "755"],
+    ["../../udev/70-boltline.rules", "usr/lib/udev/rules.d/", "644"],
+    ["../../systemd/boltline-daemon.service", "usr/lib/systemd/user/", "644"],
+    ["../../NOTICE", "usr/share/doc/boltline/", "644"],
+    ["../../systemd/README.md", "usr/share/doc/boltline/README.systemd.md", "644"],
+]

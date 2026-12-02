@@ -1,0 +1,39 @@
+# BoltLine+
+
+Native tool for Logitech HID++ devices (Bolt receivers and Bluetooth) on
+Linux, written in Rust. Windows support is planned.
+
+- `boltline list`: receivers, devices, battery and current Easy-Switch channel.
+- `boltline features <device>`: HID++ 2.0 features of a device.
+- `boltline switch <channel>`: move keyboard and mouse to another channel
+  (refused if the channel has no paired host).
+- `boltline daemon`: when one device changes channel with its Easy-Switch
+  key, the others follow.
+
+## Install (Debian, Ubuntu)
+
+Download the `.deb` from the
+[releases](https://github.com/vaayroon/boltline-plus/releases) page, then:
+
+```sh
+sudo apt install ./boltline_*_amd64.deb
+systemctl --user enable --now boltline-daemon.service   # optional: Easy-Switch sync
+```
+
+The package installs a udev rule so `boltline` works without root. Unplug
+and replug the receiver if `boltline list` finds no devices.
+
+## Build from source
+
+Needs Rust stable and `libudev-dev` and `pkg-config`:
+
+```sh
+cargo build --release
+```
+
+See `udev/README.md` and `systemd/README.md` for manual installation.
+Protocol notes: `docs/protocolo.md`.
+
+## License
+
+Apache-2.0, see `LICENSE` and `NOTICE`.
