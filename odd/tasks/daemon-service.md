@@ -9,10 +9,11 @@ Delivery: ask-on-risk. Test runner: `cargo test --workspace` (no code change exp
 
 ## Tasks
 - [x] T1 (S1) systemd user unit + install docs — inline — commit (see log)
-- [ ] T2 (S1, S2) install and enable on PC1 after confirmation — inline
+- [x] T2 (S1, S2) install and enable on PC1 after confirmation — inline — no repo change
 - [ ] T3 (S1, S3) install and enable on PC2 (user or authorized SSH) — inline
 - [ ] T4 (S1) end-to-end test: Easy-Switch 2 on one device from PC1, Easy-Switch 1 on one device from PC2 — inline
 
 ## Log
 - L1 (2026-12-02): "vamos a cerrar Easy-Switch como me recomiendas".
 - L2 (2026-12-02): T1 files written: systemd/boltline-daemon.service (Type=exec, ExecStart=%h/.cargo/bin/boltline daemon, Restart=on-failure, RestartSec=10, WantedBy=default.target), systemd/README.md. `systemd-analyze --user verify`: only complaint is the binary not installed yet.
+- L3 (2026-12-02): User: "si, instálalo y actívalo en el PC1". cargo install --locked to ~/.cargo/bin/boltline, unit copied to ~/.config/systemd/user, enabled --now. is-active: active; journal: "Watching /dev/hidraw3 (MX Keys S, MX Master 3S For Mac)".
