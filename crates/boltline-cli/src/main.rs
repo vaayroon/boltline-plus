@@ -813,7 +813,14 @@ fn flow_command(cmd: FlowCommand) -> anyhow::Result<()> {
                 .with_context(|| format!("cannot listen on port {}", config.port))?;
             println!("Answering {} on port {}.", peer_cfg.address, config.port);
             for stream in listener.incoming() {
-                let stream = stream?;
+                let stream = match stream {
+                    Ok(stream) => stream,
+                    Err(e) => {
+                        println!("Could not accept a connection: {e}");
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                        continue;
+                    }
+                };
                 let from = stream.peer_addr().ok();
                 match peer::serve_one(stream, &keys, &pinned, config.port) {
                     Ok(()) => {

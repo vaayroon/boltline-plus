@@ -89,12 +89,16 @@ impl Config {
         }
     }
 
-    /// Writes `flow.toml` in `dir`.
+    /// Writes `flow.toml` in `dir`, through a temporary file and a rename so
+    /// that a crash never leaves a truncated file.
     pub fn save(&self, dir: &Path) -> Result<(), Error> {
         std::fs::create_dir_all(dir)?;
         let text = toml::to_string(self).map_err(|e| Error::Config(e.to_string()))?;
-        std::fs::write(dir.join("flow.toml"), text)?;
-        Ok(())
+        let tmp = temp_path(&dir.join("flow.toml"));
+        let result = write_new(&tmp, &text, false)
+            .and_then(|()| std::fs::rename(&tmp, dir.join("flow.toml")).map_err(Error::from));
+        let _ = std::fs::remove_file(&tmp);
+        result
     }
 }
 
@@ -149,17 +153,40 @@ fn read_identity(path: &Path) -> Result<Keypair, Error> {
     Ok(Keypair { private, public })
 }
 
-/// Creates `path` readable only by its owner (on Unix) and writes `text`.
+/// Creates `path` readable only by its owner (on Unix) with `text`, or
+/// fails with `AlreadyExists`. The file appears complete or not at all: it
+/// is written under a temporary name, then linked into place.
 fn write_private(path: &Path, text: &str) -> Result<(), Error> {
+    let tmp = temp_path(path);
+    let result = write_new(&tmp, text, true)
+        .and_then(|()| std::fs::hard_link(&tmp, path).map_err(Error::from));
+    let _ = std::fs::remove_file(&tmp);
+    result
+}
+
+fn temp_path(path: &Path) -> std::path::PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".tmp-{}-{nanos}", std::process::id()));
+    path.with_file_name(name)
+}
+
+fn write_new(path: &Path, text: &str, private: bool) -> Result<(), Error> {
     use std::io::Write;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
-    {
+    if private {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    options.open(path)?.write_all(text.as_bytes())?;
+    #[cfg(not(unix))]
+    let _ = private;
+    let mut file = options.open(path)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
     Ok(())
 }
 

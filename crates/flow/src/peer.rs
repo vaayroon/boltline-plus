@@ -112,7 +112,8 @@ pub fn pair_connect(
 }
 
 /// Serves one connection from the pinned peer: answers its hello and
-/// pings until it disconnects.
+/// pings until it disconnects. Once the peer is authenticated, a closed,
+/// reset or idle connection ends the session normally.
 pub fn serve_one(
     stream: TcpStream,
     keys: &Keypair,
@@ -126,7 +127,17 @@ pub fn serve_one(
         match link.recv() {
             Ok(Message::Ping) => link.send(&Message::Pong)?,
             Ok(other) => tracing::debug!(?other, "ignoring message"),
-            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(Error::Io(e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Ok(());
+            }
             Err(e) => return Err(e),
         }
     }
@@ -198,6 +209,33 @@ mod tests {
         let results = server.join().unwrap();
         assert!(results[0].is_ok());
         assert!(matches!(results[1], Err(Error::UnknownPeer(_))));
+    }
+
+    #[test]
+    fn hello_with_another_version_is_refused() {
+        let (a, b) = (generate_keypair().unwrap(), generate_keypair().unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (b2, a_pub) = (b.clone(), a.public.clone());
+        let server =
+            thread::spawn(move || serve_one(listener.accept().unwrap().0, &b2, &a_pub, 1111));
+        let mut link = handshake(
+            TcpStream::connect(addr).unwrap(),
+            Role::Initiator,
+            &a,
+            Some(&b.public),
+        )
+        .unwrap();
+        link.send(&Message::Hello {
+            version: PROTOCOL_VERSION + 1,
+            listen_port: 2222,
+        })
+        .unwrap();
+        let result = server.join().unwrap();
+        assert!(
+            matches!(&result, Err(Error::Protocol(m)) if m.contains("version")),
+            "{result:?}"
+        );
     }
 
     #[test]
