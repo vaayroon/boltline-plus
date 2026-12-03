@@ -113,6 +113,14 @@ enum FlowCommand {
     Serve,
     /// Check that the paired computer answers, through the encrypted link.
     Ping,
+    /// Set the side of this computer's screens where the paired computer is.
+    ///
+    /// The pointer goes to the other computer through the outer edge of all
+    /// screens on that side. Run it on both computers (opposite sides).
+    Side {
+        #[arg(value_enum)]
+        side: SideArg,
+    },
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -832,6 +840,20 @@ fn flow_command(cmd: FlowCommand) -> anyhow::Result<()> {
                     ),
                 }
             }
+            Ok(())
+        }
+        FlowCommand::Side { side } => {
+            let peer_cfg = config
+                .peer
+                .as_mut()
+                .context("no paired computer: run `boltline flow pair` first")?;
+            peer_cfg.side = Some(side.into());
+            config.save(&dir)?;
+            println!(
+                "The paired computer is now on the {} side. Saved in {}.",
+                format!("{side:?}").to_lowercase(),
+                dir.join("flow.toml").display()
+            );
             Ok(())
         }
         FlowCommand::Ping => {

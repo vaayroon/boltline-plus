@@ -5,6 +5,7 @@
 //! `cfg`. The first backend talks to the Qtile window manager, which offers
 //! the same commands on X11 and Wayland.
 
+pub mod edge;
 #[cfg(unix)]
 pub mod qtile;
 

@@ -20,7 +20,9 @@ Linux, written in Rust. Windows support is planned.
 - `boltline flow pair [address] [--side left|right|top|bottom]`: pair with
   the other computer once, comparing a 6-digit code on both screens;
   `boltline flow serve` and `boltline flow ping` check the encrypted link
-  (TCP port 58710). Groundwork for Flow, see `docs/flow.md`.
+  (TCP port 58710). `boltline flow side left|right|top|bottom` changes the
+  side where the other computer is, without pairing again. Groundwork for
+  Flow, see `docs/flow.md`.
 
 ## Install (Debian, Ubuntu)
 
