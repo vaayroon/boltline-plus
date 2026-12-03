@@ -56,8 +56,9 @@ enum Command {
     /// Easy-Switch key, move the other devices on the same receiver too.
     ///
     /// A device follows only if every other device confirms that the target
-    /// channel has a paired host that is not the receiver it uses now. Runs until interrupted (Ctrl+C); if the
-    /// receiver is missing or unplugged, it waits and looks for it again.
+    /// channel has a paired host that is not the receiver it uses now. Runs
+    /// until interrupted (Ctrl+C); if the receiver is missing or unplugged,
+    /// it waits and looks for it again.
     Daemon {
         /// Report what would be switched without switching.
         #[arg(long)]

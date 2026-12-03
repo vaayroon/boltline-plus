@@ -285,4 +285,65 @@ mod tests {
     fn refuses_without_devices() {
         assert_eq!(plan(&[], 1).unwrap_err(), SwitchError::NoDevices);
     }
+
+    /// All three channels paired, naming the given receivers.
+    fn with_receivers(name: &str, current: u8, r: [Option<[u8; 6]>; 3]) -> SwitchCandidate<'_> {
+        SwitchCandidate {
+            name,
+            host: HostInfo { count: 3, current },
+            slots: Some(
+                r.iter()
+                    .enumerate()
+                    .map(|(i, r)| HostSlot {
+                        host: i as u8,
+                        paired: true,
+                        bus: 5,
+                        receiver: *r,
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
+    const A: Option<[u8; 6]> = Some(RECEIVER_A);
+    const B: Option<[u8; 6]> = Some(RECEIVER_B);
+
+    #[test]
+    fn already_on_target_is_skipped_not_refused() {
+        let c = [with_receivers("K", 0, [A, B, A])];
+        assert!(plan(&c, 1).unwrap().is_empty());
+    }
+
+    #[test]
+    fn unknown_descriptor_falls_back_to_paired_check() {
+        let current_unknown = [with_receivers("K", 0, [None, B, A])];
+        assert_eq!(plan(&current_unknown, 3).unwrap().len(), 1);
+        let target_unknown = [with_receivers("K", 0, [A, B, None])];
+        assert_eq!(plan(&target_unknown, 3).unwrap().len(), 1);
+        let mut current_missing = with_receivers("K", 0, [A, B, A]);
+        current_missing.slots.as_mut().unwrap().remove(0);
+        assert_eq!(plan(&[current_missing], 3).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn later_device_on_same_receiver_refuses_all() {
+        let c = [
+            with_receivers("K", 0, [A, B, B]),
+            with_receivers("M", 0, [A, B, A]),
+        ];
+        assert_eq!(
+            plan(&c, 3).unwrap_err(),
+            SwitchError::SameReceiver {
+                device: "M".into(),
+                channel: 3
+            }
+        );
+    }
+
+    #[test]
+    fn not_paired_wins_over_same_receiver() {
+        let mut k = with_receivers("K", 0, [A, B, A]);
+        k.slots.as_mut().unwrap()[2].paired = false;
+        assert!(matches!(plan(&[k], 3), Err(SwitchError::NotPaired { .. })));
+    }
 }

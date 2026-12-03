@@ -540,4 +540,39 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn host_descriptor_error_is_not_fatal_and_unpaired_hosts_are_not_queried() {
+        use crate::channel::tests::MockTransport;
+        use std::time::Duration;
+        fn long(feature: u8, address: u8, params: &[u8]) -> Vec<u8> {
+            let mut v = vec![0x11, 0x01, feature, address];
+            v.extend_from_slice(params);
+            v.resize(20, 0);
+            v
+        }
+        let mut mock = MockTransport::default();
+        mock.reads.extend([
+            long(0x00, 0x0A, &[0x09]),             // root: Change Host at index 9
+            long(0x09, 0x0A, &[0x02, 0x00]),       // getHostInfo: 2 hosts, on host 0
+            long(0x00, 0x0A, &[0x0B]),             // root: Hosts Info at index 11
+            long(0x0B, 0x1A, &[0x00, 0x01, 0x05]), // host 0 paired
+            long(0xFF, 0x0B, &[0x2A, 0x07]),       // getHostDescriptor: error
+            long(0x0B, 0x1A, &[0x01, 0x00, 0x05]), // host 1 empty
+        ]);
+        let mut ch = Channel::new(mock).with_timeout(Duration::from_millis(10));
+
+        let slots = Device::new(&mut ch, 1).host_slots().unwrap();
+
+        assert_eq!(slots.len(), 2);
+        assert!(slots[0].paired && slots[0].receiver.is_none());
+        assert!(!slots[1].paired && slots[1].receiver.is_none());
+        let descriptor_reads = ch
+            .transport()
+            .written
+            .iter()
+            .filter(|w| w[2] == 0x0B && w[3] >> 4 == 2)
+            .count();
+        assert_eq!(descriptor_reads, 1);
+    }
 }
