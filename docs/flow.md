@@ -19,6 +19,43 @@ before implementation (see `odd/tasks/flow.md`).
 4. The peer places the pointer at the matching point of its opposite edge.
 5. Later: clipboard sharing over the same link.
 
+### Edges
+
+- The frontier is the **outer edge of the whole screen layout** on the side
+  set with `boltline flow side` (or `--side` when pairing): with three
+  screens side by side and the peer on the left, only the left edge of the
+  leftmost screen counts; borders between screens never do.
+- The crossing point is sent as a position along that edge in
+  ten-thousandths of the layout's height (or width for top and bottom), so
+  layouts of different sizes map onto each other. The peer places the
+  pointer 40 pixels inside its facing edge, on the nearest screen that
+  touches that edge.
+- One crossing gives one switch: the edge is armed again only after the
+  pointer moved 80 pixels away from it. After handing over, the daemon
+  moves its own pointer 40 pixels inside so it does not rest on the edge.
+- The pointer is read every 15 ms; the screen layout every 2 s.
+
+### Which channel leads to the peer
+
+Each device may use a different Easy-Switch channel for the peer. The
+daemons tell each other the identities of their own receivers (the 6 bytes
+each device stores per channel in Hosts Info, see `docs/protocolo.md`),
+learned from the devices connected to them. For each device, the target
+is the paired channel whose receiver the peer reported. If the peer reported
+none yet (its devices have never been connected while its daemon ran), the
+target is the only paired channel whose receiver differs from the current
+one. With no match or several matches, nothing is switched. The result
+then goes through the same checks as `boltline switch` (paired, not the
+current receiver), all devices or none.
+
+### Order of a hand-over
+
+1. Pointer at the armed edge; the peer is connected (a message within 3 s).
+2. Plan the moves for all connected devices; any refusal stops here.
+3. Send `Enter { position }`; the peer places its pointer and answers
+   `Entered`. Without an answer within 1 s, nothing is switched.
+4. Change Host on each device.
+
 No input events travel over the network: the devices themselves move.
 
 ## Link between daemons
@@ -36,6 +73,12 @@ No input events travel over the network: the devices themselves move.
   first also dials, so there is one connection.
 - **Liveness**: a ping every second; the peer counts as present while any
   message arrived in the last 3 seconds. No switch towards an absent peer.
+- **Handshakes**: each incoming connection is authenticated on its own
+  thread with an overall deadline of 5 s (at most 8 at a time), so a slow or
+  unknown client cannot block the peer.
+- Any newly authenticated connection replaces the current one; a
+  `boltline flow ping` against a running daemon therefore drops the link for
+  about a second, until the dialing side connects again.
 
 ## Pairing
 
@@ -76,10 +119,14 @@ JSON inside the encrypted frames, so the set can grow:
 
 - `PairCommit { digest }`, `PairNonce { nonce }`, `PairReveal { nonce }`:
   only while pairing, before `Hello` (see Pairing); hex strings.
-- `Hello { version, listen_port }`: first message after the handshake
-  (after the pairing exchange when pairing).
+- `Hello { version, listen_port, receivers }`: first message after the
+  handshake (after the pairing exchange when pairing); `receivers` lists
+  this computer's receiver identities in hex and may be absent.
+- `Receivers { receivers }`: the list changed.
 - `Ping`, `Pong`: liveness.
-- `Enter { edge, position }` and its answer: added with edge switching.
+- `Enter { position }`: the pointer comes to the receiving computer through
+  its edge facing the sender, at `position` (0..=10000).
+- `Entered`: answer to `Enter`, the pointer is placed.
 - Clipboard messages: added last.
 
 ## Not covered yet

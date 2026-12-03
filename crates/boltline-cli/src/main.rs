@@ -2,16 +2,18 @@
 
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
-use hidpp::device::{Battery, ChargingStatus, Device, HostInfo, Presence};
+use hidpp::device::{Battery, ChargingStatus, Device, HostInfo, HostSlot, Presence};
 use hidpp::discovery::{DeviceDetails, DeviceEntry, Node, devices, discover};
 use hidpp::feature;
 use hidpp::pairing::{self, DiscoveredDevice, Session};
 use hidpp::receiver::ReceiverKind;
-use hidpp::switch::{SwitchCandidate, plan};
+use hidpp::switch::{Move, SwitchCandidate, plan};
 use hidpp::sync::{Event, Follower, TrackedDevice, watch};
 use hidpp::transport::hidapi::{HidBackend, HidapiTransport};
 use hidpp::{Channel, RECEIVER_INDEX};
 use tracing_subscriber::EnvFilter;
+
+mod flow_daemon;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -356,32 +358,69 @@ fn features(selector: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A device that supports Easy-Switch, with its channel state.
+struct SwitchTarget {
+    entry: DeviceEntry,
+    host: HostInfo,
+    /// Pairing state per channel, `None` if it could not be read.
+    slots: Option<Vec<HostSlot>>,
+}
+
+/// Connected devices that support Easy-Switch, with their channels.
+fn switch_targets(backend: &HidBackend) -> anyhow::Result<Vec<SwitchTarget>> {
+    let mut out = Vec::new();
+    for entry in devices(&discover(backend)) {
+        let Some(host) = entry.details.as_ref().and_then(|d| d.host) else {
+            continue;
+        };
+        let mut ch = Channel::new(backend.open(&entry.address.interface)?);
+        let slots = Device::new(&mut ch, entry.address.index)
+            .host_slots()
+            .map_err(
+                |err| tracing::warn!(device = %entry.name, error = %err, "cannot read host slots"),
+            )
+            .ok();
+        out.push(SwitchTarget { entry, host, slots });
+    }
+    Ok(out)
+}
+
+fn candidates(targets: &[SwitchTarget]) -> Vec<SwitchCandidate<'_>> {
+    targets
+        .iter()
+        .map(|t| SwitchCandidate {
+            name: &t.entry.name,
+            host: t.host,
+            slots: t.slots.clone(),
+        })
+        .collect()
+}
+
+/// Sends Change Host for each validated move.
+fn apply_moves(
+    backend: &HidBackend,
+    targets: &[SwitchTarget],
+    moves: &[Move<'_>],
+) -> anyhow::Result<()> {
+    for m in moves {
+        let e = &targets
+            .iter()
+            .find(|t| t.entry.name == m.name)
+            .expect("move comes from targets")
+            .entry;
+        let mut ch = Channel::new(backend.open(&e.address.interface)?);
+        Device::new(&mut ch, e.address.index)
+            .set_current_host(m.to)
+            .with_context(|| format!("cannot switch {}", e.name))?;
+        println!("{}: switched to channel {}", m.name, m.to + 1);
+    }
+    Ok(())
+}
+
 fn switch(channel: u8, dry_run: bool, yes: bool) -> anyhow::Result<()> {
     let backend = backend()?;
-    let entries: Vec<DeviceEntry> = devices(&discover(&backend))
-        .into_iter()
-        .filter(|e| e.details.as_ref().is_some_and(|d| d.host.is_some()))
-        .collect();
-
-    let mut candidates = Vec::new();
-    for e in &entries {
-        let host = e
-            .details
-            .as_ref()
-            .and_then(|d| d.host)
-            .expect("filtered above");
-        let mut ch = Channel::new(backend.open(&e.address.interface)?);
-        let slots = Device::new(&mut ch, e.address.index)
-            .host_slots()
-            .map_err(|err| tracing::warn!(device = %e.name, error = %err, "cannot read host slots"))
-            .ok();
-        candidates.push(SwitchCandidate {
-            name: &e.name,
-            host,
-            slots,
-        });
-    }
-
+    let targets = switch_targets(&backend)?;
+    let candidates = candidates(&targets);
     let moves = plan(&candidates, channel)?;
     if moves.is_empty() {
         println!("All devices are already on channel {channel}.");
@@ -403,18 +442,7 @@ fn switch(channel: u8, dry_run: bool, yes: bool) -> anyhow::Result<()> {
         println!("Cancelled.");
         return Ok(());
     }
-    for m in &moves {
-        let e = entries
-            .iter()
-            .find(|e| e.name == m.name)
-            .expect("move comes from entries");
-        let mut ch = Channel::new(backend.open(&e.address.interface)?);
-        Device::new(&mut ch, e.address.index)
-            .set_current_host(m.to)
-            .with_context(|| format!("cannot switch {}", e.name))?;
-        println!("{}: switched to channel {}", m.name, m.to + 1);
-    }
-    Ok(())
+    apply_moves(&backend, &targets, &moves)
 }
 
 fn confirm(channel: u8) -> anyhow::Result<bool> {
@@ -459,6 +487,7 @@ impl Notice {
 
 fn daemon(dry_run: bool) -> anyhow::Result<()> {
     let mut backend = backend()?;
+    flow_daemon::start(dry_run);
     let mut status = Notice::default();
     let mut refresh_error = Notice::default();
     loop {

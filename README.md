@@ -9,7 +9,11 @@ Linux, written in Rust. Windows support is planned.
   (refused if the channel has no paired host, or if it is paired with the
   receiver they are using now).
 - `boltline daemon`: when one device changes channel with its Easy-Switch
-  key, the others follow.
+  key, the others follow. With a paired computer (`boltline flow pair`) and
+  a side (`boltline flow side`), it also does Flow: when the pointer reaches
+  the outer screen edge facing the other computer, and that computer's
+  daemon answers, the keyboard and mouse switch to it and its pointer comes
+  in at the same height (Qtile only for now). `--dry-run` prints instead.
 - `boltline pair`: pair a device in pairing mode with the Bolt receiver
   (select the Easy-Switch channel and hold its key until the light blinks
   fast; asks before pairing and shows the passkey to type or click).
