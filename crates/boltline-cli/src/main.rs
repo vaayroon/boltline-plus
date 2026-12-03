@@ -762,10 +762,10 @@ fn flow_command(cmd: FlowCommand) -> anyhow::Result<()> {
     use flow::peer;
 
     let dir = config_dir()?;
-    let keys = load_or_create_identity(&dir)?;
     let mut config = Config::load(&dir)?;
     match cmd {
         FlowCommand::Pair { address, side } => {
+            let keys = load_or_create_identity(&dir)?;
             let pairing = match address {
                 Some(address) => {
                     let target = peer::resolve(&address, config.port)?;
@@ -808,6 +808,7 @@ fn flow_command(cmd: FlowCommand) -> anyhow::Result<()> {
                 .peer
                 .context("no paired computer: run `boltline flow pair` first")?;
             let pinned = unhex(&peer_cfg.key).context("invalid peer key in flow.toml")?;
+            let keys = load_or_create_identity(&dir)?;
             let listener = std::net::TcpListener::bind(("0.0.0.0", config.port))
                 .with_context(|| format!("cannot listen on port {}", config.port))?;
             println!("Answering {} on port {}.", peer_cfg.address, config.port);
@@ -832,6 +833,7 @@ fn flow_command(cmd: FlowCommand) -> anyhow::Result<()> {
                 .context("no paired computer: run `boltline flow pair` first")?;
             let pinned = unhex(&peer_cfg.key).context("invalid peer key in flow.toml")?;
             let target = peer::resolve(&peer_cfg.address, config.port)?;
+            let keys = load_or_create_identity(&dir)?;
             let rtt = peer::ping(target, &keys, &pinned, config.port)
                 .with_context(|| format!("{} does not answer", peer_cfg.address))?;
             println!(

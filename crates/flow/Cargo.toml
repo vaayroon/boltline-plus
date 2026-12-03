@@ -13,4 +13,6 @@ tracing.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 snow.workspace = true
+blake2.workspace = true
+getrandom.workspace = true
 toml.workspace = true

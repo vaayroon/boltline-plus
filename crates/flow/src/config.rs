@@ -27,6 +27,7 @@ pub enum Side {
 
 /// The paired computer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Peer {
     /// Host name or IP address, with optional `:port`.
     pub address: String,
@@ -38,6 +39,7 @@ pub struct Peer {
 
 /// Contents of `flow.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default = "default_port")]
     pub port: u16,
@@ -72,7 +74,15 @@ impl Config {
         let path = dir.join("flow.toml");
         match std::fs::read_to_string(&path) {
             Ok(text) => {
-                toml::from_str(&text).map_err(|e| Error::Config(format!("{}: {e}", path.display())))
+                let config: Self = toml::from_str(&text)
+                    .map_err(|e| Error::Config(format!("{}: {e}", path.display())))?;
+                if config.port == 0 {
+                    return Err(Error::Config(format!(
+                        "{}: port 0 is not valid",
+                        path.display()
+                    )));
+                }
+                Ok(config)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e.into()),
@@ -89,30 +99,54 @@ impl Config {
 }
 
 /// Reads this computer's key pair from `dir`, creating it on first use.
+///
+/// On Unix, a key file that group or others can read is refused: the
+/// private key may have leaked, and the user must decide what to do.
 pub fn load_or_create_identity(dir: &Path) -> Result<Keypair, Error> {
     let path = dir.join("flow-key");
-    match std::fs::read_to_string(&path) {
-        Ok(text) => {
-            let bad = || Error::Config(format!("{} is not a valid key file", path.display()));
-            let mut lines = text.lines().map(str::trim);
-            let private = lines.next().and_then(unhex).ok_or_else(bad)?;
-            let public = lines.next().and_then(unhex).ok_or_else(bad)?;
-            if private.len() != 32 || public.len() != 32 {
-                return Err(bad());
-            }
-            Ok(Keypair { private, public })
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+    match read_identity(&path) {
+        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
             let keys = generate_keypair()?;
             std::fs::create_dir_all(dir)?;
-            write_private(
+            match write_private(
                 &path,
                 &format!("{}\n{}\n", hex(&keys.private), hex(&keys.public)),
-            )?;
-            Ok(keys)
+            ) {
+                Ok(()) => Ok(keys),
+                // Another process created it first: use that one.
+                Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    read_identity(&path)
+                }
+                Err(e) => Err(e),
+            }
         }
-        Err(e) => Err(e.into()),
+        other => other,
     }
+}
+
+fn read_identity(path: &Path) -> Result<Keypair, Error> {
+    let text = std::fs::read_to_string(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path)?.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(Error::Config(format!(
+                "{} can be read by other users (mode 0{mode:o}); \
+                 if nobody else had access, run `chmod 600` on it, \
+                 otherwise delete it and pair again",
+                path.display()
+            )));
+        }
+    }
+    let bad = || Error::Config(format!("{} is not a valid key file", path.display()));
+    let mut lines = text.lines().map(str::trim);
+    let private = lines.next().and_then(unhex).ok_or_else(bad)?;
+    let public = lines.next().and_then(unhex).ok_or_else(bad)?;
+    if private.len() != 32 || public.len() != 32 {
+        return Err(bad());
+    }
+    Ok(Keypair { private, public })
 }
 
 /// Creates `path` readable only by its owner (on Unix) and writes `text`.
@@ -157,6 +191,16 @@ mod tests {
         assert_eq!(Config::load(&dir).unwrap(), cfg);
         std::fs::write(dir.join("flow.toml"), "port = \"x\"").unwrap();
         assert!(matches!(Config::load(&dir), Err(Error::Config(_))));
+        std::fs::write(dir.join("flow.toml"), "prot = 60000").unwrap();
+        assert!(matches!(Config::load(&dir), Err(Error::Config(_))));
+        std::fs::write(
+            dir.join("flow.toml"),
+            "[peer]\naddress = \"h\"\nkey = \"ab\"\nsid = \"left\"",
+        )
+        .unwrap();
+        assert!(matches!(Config::load(&dir), Err(Error::Config(_))));
+        std::fs::write(dir.join("flow.toml"), "port = 0").unwrap();
+        assert!(matches!(Config::load(&dir), Err(Error::Config(_))));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -174,6 +218,16 @@ mod tests {
                 .permissions()
                 .mode();
             assert_eq!(mode & 0o777, 0o600);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = dir.join("flow-key");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(
+                matches!(load_or_create_identity(&dir), Err(Error::Config(m)) if m.contains("other users"))
+            );
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
         std::fs::write(dir.join("flow-key"), "nothex\n").unwrap();
         assert!(matches!(

@@ -2,11 +2,14 @@
 //!
 //! Frames: 2-byte big-endian length, then one Noise message. The handshake is
 //! `Noise_XX_25519_ChaChaPoly_BLAKE2s`: both sides learn each other's static
-//! public key. With a pinned key, any other peer is rejected; without one
-//! (pairing), both sides show a code derived from the handshake hash for the
-//! user to compare.
+//! public key. With a pinned key, any other peer is rejected. Without one
+//! (pairing), [`pairing_exchange`] derives a code for the user to compare on
+//! both screens, with a commit-reveal step so that a man in the middle
+//! cannot steer the two codes to match.
 
 use std::io::{Read, Write};
+
+use blake2::{Blake2s256, Digest};
 
 use crate::Error;
 use crate::message::Message;
@@ -56,8 +59,8 @@ pub struct Link<S> {
     transport: snow::TransportState,
     /// Static public key of the other side.
     pub remote_key: Vec<u8>,
-    /// 6-digit code derived from the handshake hash; equal on both sides.
-    pub code: String,
+    /// Noise handshake hash; equal on both sides of one handshake.
+    pub handshake_hash: Vec<u8>,
 }
 
 /// Runs the handshake on `stream`. With `pinned`, fails with
@@ -95,12 +98,12 @@ pub fn handshake<S: Read + Write>(
         .get_remote_static()
         .ok_or_else(|| Error::Protocol("handshake ended without the peer's key".into()))?
         .to_vec();
-    let code = pairing_code(hs.get_handshake_hash());
+    let handshake_hash = hs.get_handshake_hash().to_vec();
     Ok(Link {
         stream,
         transport: hs.into_transport_mode()?,
         remote_key,
-        code,
+        handshake_hash,
     })
 }
 
@@ -143,7 +146,93 @@ impl<S: Read + Write> Link<S> {
     }
 }
 
-/// 6-digit pairing code from a handshake hash.
+/// Size of the random values exchanged during pairing.
+const PAIR_NONCE_LEN: usize = 32;
+
+fn random_nonce() -> Result<[u8; PAIR_NONCE_LEN], Error> {
+    let mut n = [0u8; PAIR_NONCE_LEN];
+    getrandom::fill(&mut n).map_err(|e| Error::Protocol(format!("no random source: {e}")))?;
+    Ok(n)
+}
+
+fn digest(parts: &[&[u8]]) -> Vec<u8> {
+    let mut h = Blake2s256::new();
+    for p in parts {
+        h.update(p);
+    }
+    h.finalize().to_vec()
+}
+
+/// Commitment of the connecting side, bound to this handshake.
+pub fn pair_commitment(handshake_hash: &[u8], nonce: &[u8]) -> Vec<u8> {
+    digest(&[b"boltline-flow commit", handshake_hash, nonce])
+}
+
+/// The code both screens show: from the handshake hash and both random values.
+pub fn pair_code(handshake_hash: &[u8], initiator_nonce: &[u8], responder_nonce: &[u8]) -> String {
+    pairing_code(&digest(&[
+        b"boltline-flow code",
+        handshake_hash,
+        initiator_nonce,
+        responder_nonce,
+    ]))
+}
+
+fn hex_field(text: &str, what: &str) -> Result<Vec<u8>, Error> {
+    unhex(text)
+        .filter(|v| v.len() == PAIR_NONCE_LEN)
+        .ok_or_else(|| Error::Protocol(format!("bad {what} in pairing")))
+}
+
+/// Runs the pairing code exchange on a fresh link and returns the code.
+///
+/// The connecting side (initiator) first commits to a random value, the
+/// waiting side answers with its own, then the initiator reveals its value.
+/// Each side fixes its value before it sees the other's, so a man in the
+/// middle, who runs one link with each computer, cannot make the two codes
+/// equal except by chance (1 in a million).
+pub fn pairing_exchange<S: Read + Write>(link: &mut Link<S>, role: Role) -> Result<String, Error> {
+    let h = link.handshake_hash.clone();
+    match role {
+        Role::Initiator => {
+            let mine = random_nonce()?;
+            link.send(&Message::PairCommit {
+                digest: hex(&pair_commitment(&h, &mine)),
+            })?;
+            let theirs = match link.recv()? {
+                Message::PairNonce { nonce } => hex_field(&nonce, "nonce")?,
+                other => return Err(Error::Protocol(format!("expected nonce, got {other:?}"))),
+            };
+            link.send(&Message::PairReveal { nonce: hex(&mine) })?;
+            Ok(pair_code(&h, &mine, &theirs))
+        }
+        Role::Responder => {
+            let commitment = match link.recv()? {
+                Message::PairCommit { digest } => unhex(&digest)
+                    .ok_or_else(|| Error::Protocol("bad commitment in pairing".into()))?,
+                other => {
+                    return Err(Error::Protocol(format!(
+                        "expected commitment, got {other:?}"
+                    )));
+                }
+            };
+            let mine = random_nonce()?;
+            link.send(&Message::PairNonce { nonce: hex(&mine) })?;
+            let theirs = match link.recv()? {
+                Message::PairReveal { nonce } => hex_field(&nonce, "reveal")?,
+                other => return Err(Error::Protocol(format!("expected reveal, got {other:?}"))),
+            };
+            if pair_commitment(&h, &theirs) != commitment {
+                return Err(Error::Protocol(
+                    "the other side did not keep its commitment: possible interception".into(),
+                ));
+            }
+            Ok(pair_code(&h, &theirs, &mine))
+        }
+    }
+}
+
+/// 6-digit code from the first 4 bytes of a digest.
 pub fn pairing_code(handshake_hash: &[u8]) -> String {
     let mut first = [0u8; 4];
     let n = handshake_hash.len().min(4);
@@ -158,7 +247,7 @@ pub fn hex(bytes: &[u8]) -> String {
 
 /// Parses lowercase or uppercase hexadecimal.
 pub fn unhex(text: &str) -> Option<Vec<u8>> {
-    if text.len() % 2 != 0 {
+    if text.len() % 2 != 0 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     (0..text.len())
@@ -195,15 +284,64 @@ mod tests {
     }
 
     #[test]
-    fn pairing_handshake_shows_the_same_code_and_keys() {
+    fn pairing_exchange_gives_the_same_code_and_keys() {
         let (a, b) = (generate_keypair().unwrap(), generate_keypair().unwrap());
-        let (ia, ib) = pair_up(a.clone(), None, b.clone(), None);
-        let (ia, ib) = (ia.unwrap(), ib.unwrap());
-        assert_eq!(ia.code, ib.code);
-        assert_eq!(ia.code.len(), 6);
-        assert!(ia.code.bytes().all(|c| c.is_ascii_digit()));
-        assert_eq!(ia.remote_key, b.public);
-        assert_eq!(ib.remote_key, a.public);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let b2 = b.clone();
+        let responder = thread::spawn(move || {
+            let mut l =
+                handshake(listener.accept().unwrap().0, Role::Responder, &b2, None).unwrap();
+            let code = pairing_exchange(&mut l, Role::Responder).unwrap();
+            (code, l.remote_key)
+        });
+        let mut l =
+            handshake(TcpStream::connect(addr).unwrap(), Role::Initiator, &a, None).unwrap();
+        let code_a = pairing_exchange(&mut l, Role::Initiator).unwrap();
+        let (code_b, key_seen_by_b) = responder.join().unwrap();
+        assert_eq!(code_a, code_b);
+        assert_eq!(code_a.len(), 6);
+        assert!(code_a.bytes().all(|c| c.is_ascii_digit()));
+        assert_eq!(l.remote_key, b.public);
+        assert_eq!(key_seen_by_b, a.public);
+    }
+
+    #[test]
+    fn responder_rejects_a_reveal_that_breaks_the_commitment() {
+        let (a, b) = (generate_keypair().unwrap(), generate_keypair().unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let responder = thread::spawn(move || {
+            let mut l = handshake(listener.accept().unwrap().0, Role::Responder, &b, None).unwrap();
+            pairing_exchange(&mut l, Role::Responder)
+        });
+        let mut l =
+            handshake(TcpStream::connect(addr).unwrap(), Role::Initiator, &a, None).unwrap();
+        let h = l.handshake_hash.clone();
+        l.send(&Message::PairCommit {
+            digest: hex(&pair_commitment(&h, &[1u8; 32])),
+        })
+        .unwrap();
+        assert!(matches!(l.recv().unwrap(), Message::PairNonce { .. }));
+        // Reveal another value than the committed one, as a code-steering
+        // man in the middle would need to.
+        l.send(&Message::PairReveal {
+            nonce: hex(&[2u8; 32]),
+        })
+        .unwrap();
+        assert!(
+            matches!(responder.join().unwrap(), Err(Error::Protocol(m)) if m.contains("commitment"))
+        );
+    }
+
+    #[test]
+    fn code_depends_on_both_random_values() {
+        let h = [7u8; 32];
+        let base = pair_code(&h, &[1; 32], &[2; 32]);
+        assert_ne!(base, pair_code(&h, &[1; 32], &[3; 32]));
+        assert_ne!(base, pair_code(&h, &[4; 32], &[2; 32]));
+        assert_ne!(base, pair_code(&[8u8; 32], &[1; 32], &[2; 32]));
+        assert_eq!(base, pair_code(&h, &[1; 32], &[2; 32]));
     }
 
     #[test]
@@ -243,6 +381,7 @@ mod tests {
         let (a, b) = (generate_keypair().unwrap(), generate_keypair().unwrap());
         let (ia, ib) = pair_up(a, None, b, None);
         let (mut ia, ib) = (ia.unwrap(), ib.unwrap());
+        assert_eq!(ia.handshake_hash, ib.handshake_hash);
         ia.send(&Message::Ping).unwrap();
         // Read the raw frame on b's socket.
         let mut raw = ib.stream;
@@ -269,6 +408,7 @@ mod tests {
         assert_eq!(unhex("0aFF"), Some(vec![0x0a, 0xff]));
         assert_eq!(unhex("abc"), None);
         assert_eq!(unhex("zz"), None);
+        assert_eq!(unhex("+a"), None);
     }
 
     #[test]

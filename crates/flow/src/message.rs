@@ -18,6 +18,18 @@ pub enum Message {
     },
     Ping,
     Pong,
+    /// Pairing, connecting side: commitment to its random value (hex).
+    PairCommit {
+        digest: String,
+    },
+    /// Pairing, waiting side: its random value (hex).
+    PairNonce {
+        nonce: String,
+    },
+    /// Pairing, connecting side: the committed random value (hex).
+    PairReveal {
+        nonce: String,
+    },
 }
 
 impl Message {

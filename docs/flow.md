@@ -43,10 +43,23 @@ Done once, by hand, on both computers:
 
 1. Computer A: `boltline flow pair` listens and prints its addresses.
 2. Computer B: `boltline flow pair <address of A>` connects.
-3. Both run the Noise XX handshake without a pinned key and show a 6-digit
-   code derived from the handshake hash. The user checks that both screens
-   show the same code and confirms on each computer. A man in the middle
-   would produce different codes.
+3. Both run the Noise XX handshake without a pinned key. Inside the
+   encrypted link, a commit-reveal exchange fixes the code:
+   - B (the connecting side) picks a random 32-byte value `nB` and sends
+     `pair_commit` with `BLAKE2s("boltline-flow commit" ‖ h ‖ nB)`, where `h`
+     is the handshake hash.
+   - A answers `pair_nonce` with its own random value `nA`.
+   - B sends `pair_reveal` with `nB`; A checks it against the commitment
+     and drops the connection if it does not match.
+   - Both show the 6-digit code from the first 4 bytes of
+     `BLAKE2s("boltline-flow code" ‖ h ‖ nB ‖ nA)`, modulo 1 000 000.
+
+   The user checks that both screens show the same code and confirms on
+   each computer. A code taken from the handshake hash alone is not enough:
+   a man in the middle sends the last handshake message and can try many
+   payloads until the two hashes give the same code. With commit-reveal,
+   every side fixes its value before it sees the other side's, so a man in
+   the middle gets equal codes only by chance (1 in a million per attempt).
 4. Each computer stores the peer's public key and address.
 
 ## Files
@@ -61,7 +74,10 @@ Under `$XDG_CONFIG_HOME/boltline/` (default `~/.config/boltline/`):
 
 JSON inside the encrypted frames, so the set can grow:
 
-- `Hello { version, listen_port }`: first message after the handshake.
+- `PairCommit { digest }`, `PairNonce { nonce }`, `PairReveal { nonce }`:
+  only while pairing, before `Hello` (see Pairing); hex strings.
+- `Hello { version, listen_port }`: first message after the handshake
+  (after the pairing exchange when pairing).
 - `Ping`, `Pong`: liveness.
 - `Enter { edge, position }` and its answer: added with edge switching.
 - Clipboard messages: added last.

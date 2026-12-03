@@ -1,10 +1,10 @@
 //! Talking to the other computer over TCP: pairing, serving and ping.
 
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 use crate::Error;
-use crate::link::{Keypair, Link, Role, handshake};
+use crate::link::{Keypair, Link, Role, handshake, pairing_exchange};
 use crate::message::{Message, PROTOCOL_VERSION};
 
 /// How long to wait for the other computer before giving up.
@@ -21,17 +21,26 @@ pub struct Pairing {
     pub address: SocketAddr,
 }
 
-/// Resolves `host` or `host:port` (default `port`).
+/// Resolves `host`, `host:port`, an IPv4 or IPv6 address, or
+/// `[ipv6]:port`; without a port, `port` is used. Port 0 is refused.
 pub fn resolve(address: &str, port: u16) -> Result<SocketAddr, Error> {
-    let with_port = if address.parse::<SocketAddr>().is_ok() || address.contains(':') {
-        address.to_owned()
+    let bare = address.trim_start_matches('[').trim_end_matches(']');
+    let found = if let Ok(addr) = address.parse::<SocketAddr>() {
+        Some(addr)
+    } else if let Ok(ip) = bare.parse::<IpAddr>() {
+        Some(SocketAddr::new(ip, port))
+    } else if address.contains(':') {
+        address.to_socket_addrs()?.next()
     } else {
-        format!("{address}:{port}")
+        (address, port).to_socket_addrs()?.next()
     };
-    with_port
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| Error::Config(format!("cannot resolve {address}")))
+    match found {
+        Some(addr) if addr.port() == 0 => {
+            Err(Error::Config(format!("{address}: port 0 is not valid")))
+        }
+        Some(addr) => Ok(addr),
+        None => Err(Error::Config(format!("cannot resolve {address}"))),
+    }
 }
 
 fn prepare(stream: &TcpStream) -> Result<(), Error> {
@@ -60,13 +69,14 @@ fn exchange_hello(link: &mut Link<TcpStream>, listen_port: u16) -> Result<u16, E
     }
 }
 
-fn pairing(mut link: Link<TcpStream>, listen_port: u16) -> Result<Pairing, Error> {
+fn pairing(mut link: Link<TcpStream>, role: Role, listen_port: u16) -> Result<Pairing, Error> {
+    let code = pairing_exchange(&mut link, role)?;
     let peer_port = exchange_hello(&mut link, listen_port)?;
     let mut address = link.stream().peer_addr()?;
     address.set_port(peer_port);
     Ok(Pairing {
         key: link.remote_key.clone(),
-        code: link.code.clone(),
+        code,
         address,
     })
 }
@@ -79,7 +89,11 @@ pub fn pair_accept(
 ) -> Result<Pairing, Error> {
     let (stream, _) = listener.accept()?;
     prepare(&stream)?;
-    pairing(handshake(stream, Role::Responder, keys, None)?, listen_port)
+    pairing(
+        handshake(stream, Role::Responder, keys, None)?,
+        Role::Responder,
+        listen_port,
+    )
 }
 
 /// Connects to `address` to pair (no key pinned yet).
@@ -90,7 +104,11 @@ pub fn pair_connect(
 ) -> Result<Pairing, Error> {
     let stream = TcpStream::connect_timeout(&address, TIMEOUT)?;
     prepare(&stream)?;
-    pairing(handshake(stream, Role::Initiator, keys, None)?, listen_port)
+    pairing(
+        handshake(stream, Role::Initiator, keys, None)?,
+        Role::Initiator,
+        listen_port,
+    )
 }
 
 /// Serves one connection from the pinned peer: answers its hello and
@@ -192,5 +210,22 @@ mod tests {
             resolve("127.0.0.1:9", 58710).unwrap(),
             "127.0.0.1:9".parse().unwrap()
         );
+        assert_eq!(
+            resolve("::1", 58710).unwrap(),
+            "[::1]:58710".parse().unwrap()
+        );
+        assert_eq!(
+            resolve("[::1]", 58710).unwrap(),
+            "[::1]:58710".parse().unwrap()
+        );
+        assert_eq!(
+            resolve("[::1]:9", 58710).unwrap(),
+            "[::1]:9".parse().unwrap()
+        );
+        assert!(matches!(
+            resolve("127.0.0.1:0", 58710),
+            Err(Error::Config(_))
+        ));
+        assert!(matches!(resolve("127.0.0.1", 0), Err(Error::Config(_))));
     }
 }
