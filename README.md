@@ -17,6 +17,10 @@ Linux, written in Rust. Windows support is planned.
   first).
 - `boltline desktop`: desktop backend, screens and pointer position
   (read-only; groundwork for Flow; supported: Qtile on X11 and Wayland).
+- `boltline flow pair [address] [--side left|right|top|bottom]`: pair with
+  the other computer once, comparing a 6-digit code on both screens;
+  `boltline flow serve` and `boltline flow ping` check the encrypted link
+  (TCP port 58710). Groundwork for Flow, see `docs/flow.md`.
 
 ## Install (Debian, Ubuntu)
 

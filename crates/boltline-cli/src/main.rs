@@ -75,6 +75,9 @@ enum Command {
         #[arg(long, default_value_t = 30)]
         timeout: u8,
     },
+    /// Link with the other computer for Flow (pairing and checks).
+    #[command(subcommand)]
+    Flow(FlowCommand),
     /// Show the desktop backend, the screens and the pointer position.
     ///
     /// Read-only. Supported desktops: Qtile (X11 and Wayland).
@@ -90,6 +93,45 @@ enum Command {
         #[arg(short, long)]
         yes: bool,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum FlowCommand {
+    /// Pair with the other computer, once.
+    ///
+    /// Run `boltline flow pair` on one computer (it waits), then
+    /// `boltline flow pair <address>` on the other. Both show a 6-digit code:
+    /// confirm only if the codes are the same on both screens.
+    Pair {
+        /// Address of the computer that is waiting (host or IP, optional :port).
+        address: Option<String>,
+        /// Side of this computer's screens where the other computer is.
+        #[arg(long, value_enum)]
+        side: Option<SideArg>,
+    },
+    /// Answer the paired computer's checks until interrupted (Ctrl+C).
+    Serve,
+    /// Check that the paired computer answers, through the encrypted link.
+    Ping,
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum SideArg {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl From<SideArg> for flow::config::Side {
+    fn from(s: SideArg) -> Self {
+        match s {
+            SideArg::Left => Self::Left,
+            SideArg::Right => Self::Right,
+            SideArg::Top => Self::Top,
+            SideArg::Bottom => Self::Bottom,
+        }
+    }
 }
 
 fn init_tracing(verbose: u8) {
@@ -121,6 +163,7 @@ fn main() -> anyhow::Result<()> {
         Command::Pair { timeout } => pair(timeout),
         Command::Unpair { device, yes } => unpair(&device, yes),
         Command::Desktop => desktop_info(),
+        Command::Flow(cmd) => flow_command(cmd),
     }
 }
 
@@ -711,6 +754,102 @@ fn desktop_info() -> anyhow::Result<()> {
 #[cfg(not(unix))]
 fn desktop_info() -> anyhow::Result<()> {
     bail!("no desktop backend for this operating system yet")
+}
+
+fn flow_command(cmd: FlowCommand) -> anyhow::Result<()> {
+    use flow::config::{Config, Peer, config_dir, load_or_create_identity};
+    use flow::link::{hex, unhex};
+    use flow::peer;
+
+    let dir = config_dir()?;
+    let keys = load_or_create_identity(&dir)?;
+    let mut config = Config::load(&dir)?;
+    match cmd {
+        FlowCommand::Pair { address, side } => {
+            let pairing = match address {
+                Some(address) => {
+                    let target = peer::resolve(&address, config.port)?;
+                    println!("Connecting to {target}...");
+                    peer::pair_connect(target, &keys, config.port)?
+                }
+                None => {
+                    let listener = std::net::TcpListener::bind(("0.0.0.0", config.port))
+                        .with_context(|| format!("cannot listen on port {}", config.port))?;
+                    match local_ip() {
+                        Some(ip) => println!(
+                            "Waiting on port {}. On the other computer run: boltline flow pair {ip}",
+                            config.port
+                        ),
+                        None => println!("Waiting on port {}.", config.port),
+                    }
+                    peer::pair_accept(&listener, &keys, config.port)?
+                }
+            };
+            println!("Connected to {}.", pairing.address);
+            println!("Pairing code: {}", pairing.code);
+            if config.peer.is_some() {
+                println!("This replaces the computer paired before.");
+            }
+            if !confirm_yes("Type 'yes' if the other computer shows the same code: ")? {
+                println!("Cancelled. Nothing was saved.");
+                return Ok(());
+            }
+            config.peer = Some(Peer {
+                address: pairing.address.to_string(),
+                key: hex(&pairing.key),
+                side: side.map(Into::into),
+            });
+            config.save(&dir)?;
+            println!("Paired. Saved in {}.", dir.join("flow.toml").display());
+            Ok(())
+        }
+        FlowCommand::Serve => {
+            let peer_cfg = config
+                .peer
+                .context("no paired computer: run `boltline flow pair` first")?;
+            let pinned = unhex(&peer_cfg.key).context("invalid peer key in flow.toml")?;
+            let listener = std::net::TcpListener::bind(("0.0.0.0", config.port))
+                .with_context(|| format!("cannot listen on port {}", config.port))?;
+            println!("Answering {} on port {}.", peer_cfg.address, config.port);
+            for stream in listener.incoming() {
+                let stream = stream?;
+                let from = stream.peer_addr().ok();
+                match peer::serve_one(stream, &keys, &pinned, config.port) {
+                    Ok(()) => {
+                        println!("Checked by {}.", from.map_or("?".into(), |a| a.to_string()))
+                    }
+                    Err(e) => println!(
+                        "Refused {}: {e}",
+                        from.map_or("?".into(), |a| a.to_string())
+                    ),
+                }
+            }
+            Ok(())
+        }
+        FlowCommand::Ping => {
+            let peer_cfg = config
+                .peer
+                .context("no paired computer: run `boltline flow pair` first")?;
+            let pinned = unhex(&peer_cfg.key).context("invalid peer key in flow.toml")?;
+            let target = peer::resolve(&peer_cfg.address, config.port)?;
+            let rtt = peer::ping(target, &keys, &pinned, config.port)
+                .with_context(|| format!("{} does not answer", peer_cfg.address))?;
+            println!(
+                "{} answers ({:.1} ms).",
+                peer_cfg.address,
+                rtt.as_secs_f64() * 1000.0
+            );
+            Ok(())
+        }
+    }
+}
+
+/// This computer's address on the local network, as seen by the routing
+/// table (no packet is sent).
+fn local_ip() -> Option<std::net::IpAddr> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("192.0.2.1:9").ok()?;
+    socket.local_addr().ok().map(|a| a.ip())
 }
 
 fn confirm_yes(prompt: &str) -> anyhow::Result<bool> {

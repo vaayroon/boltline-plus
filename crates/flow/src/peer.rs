@@ -1,0 +1,196 @@
+//! Talking to the other computer over TCP: pairing, serving and ping.
+
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::time::{Duration, Instant};
+
+use crate::Error;
+use crate::link::{Keypair, Link, Role, handshake};
+use crate::message::{Message, PROTOCOL_VERSION};
+
+/// How long to wait for the other computer before giving up.
+pub const TIMEOUT: Duration = Duration::from_secs(5);
+
+/// What the other side of a pairing reported.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pairing {
+    /// Peer's public key.
+    pub key: Vec<u8>,
+    /// Code to compare on both screens.
+    pub code: String,
+    /// Address to reach the peer's daemon: its IP and listen port.
+    pub address: SocketAddr,
+}
+
+/// Resolves `host` or `host:port` (default `port`).
+pub fn resolve(address: &str, port: u16) -> Result<SocketAddr, Error> {
+    let with_port = if address.parse::<SocketAddr>().is_ok() || address.contains(':') {
+        address.to_owned()
+    } else {
+        format!("{address}:{port}")
+    };
+    with_port
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| Error::Config(format!("cannot resolve {address}")))
+}
+
+fn prepare(stream: &TcpStream) -> Result<(), Error> {
+    stream.set_read_timeout(Some(TIMEOUT))?;
+    stream.set_write_timeout(Some(TIMEOUT))?;
+    stream.set_nodelay(true)?;
+    Ok(())
+}
+
+/// Both sides send `Hello` and read the other's; returns the peer's
+/// listen port.
+fn exchange_hello(link: &mut Link<TcpStream>, listen_port: u16) -> Result<u16, Error> {
+    link.send(&Message::Hello {
+        version: PROTOCOL_VERSION,
+        listen_port,
+    })?;
+    match link.recv()? {
+        Message::Hello {
+            version,
+            listen_port,
+        } if version == PROTOCOL_VERSION => Ok(listen_port),
+        Message::Hello { version, .. } => Err(Error::Protocol(format!(
+            "the other computer speaks version {version}, this one {PROTOCOL_VERSION}"
+        ))),
+        other => Err(Error::Protocol(format!("expected hello, got {other:?}"))),
+    }
+}
+
+fn pairing(mut link: Link<TcpStream>, listen_port: u16) -> Result<Pairing, Error> {
+    let peer_port = exchange_hello(&mut link, listen_port)?;
+    let mut address = link.stream().peer_addr()?;
+    address.set_port(peer_port);
+    Ok(Pairing {
+        key: link.remote_key.clone(),
+        code: link.code.clone(),
+        address,
+    })
+}
+
+/// Waits for one pairing connection on `listener` (no key pinned yet).
+pub fn pair_accept(
+    listener: &TcpListener,
+    keys: &Keypair,
+    listen_port: u16,
+) -> Result<Pairing, Error> {
+    let (stream, _) = listener.accept()?;
+    prepare(&stream)?;
+    pairing(handshake(stream, Role::Responder, keys, None)?, listen_port)
+}
+
+/// Connects to `address` to pair (no key pinned yet).
+pub fn pair_connect(
+    address: SocketAddr,
+    keys: &Keypair,
+    listen_port: u16,
+) -> Result<Pairing, Error> {
+    let stream = TcpStream::connect_timeout(&address, TIMEOUT)?;
+    prepare(&stream)?;
+    pairing(handshake(stream, Role::Initiator, keys, None)?, listen_port)
+}
+
+/// Serves one connection from the pinned peer: answers its hello and
+/// pings until it disconnects.
+pub fn serve_one(
+    stream: TcpStream,
+    keys: &Keypair,
+    pinned: &[u8],
+    listen_port: u16,
+) -> Result<(), Error> {
+    prepare(&stream)?;
+    let mut link = handshake(stream, Role::Responder, keys, Some(pinned))?;
+    exchange_hello(&mut link, listen_port)?;
+    loop {
+        match link.recv() {
+            Ok(Message::Ping) => link.send(&Message::Pong)?,
+            Ok(other) => tracing::debug!(?other, "ignoring message"),
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Connects to the pinned peer at `address`, says hello and measures one
+/// ping round trip.
+pub fn ping(
+    address: SocketAddr,
+    keys: &Keypair,
+    pinned: &[u8],
+    listen_port: u16,
+) -> Result<Duration, Error> {
+    let stream = TcpStream::connect_timeout(&address, TIMEOUT)?;
+    prepare(&stream)?;
+    let mut link = handshake(stream, Role::Initiator, keys, Some(pinned))?;
+    exchange_hello(&mut link, listen_port)?;
+    let start = Instant::now();
+    link.send(&Message::Ping)?;
+    match link.recv()? {
+        Message::Pong => Ok(start.elapsed()),
+        other => Err(Error::Protocol(format!("expected pong, got {other:?}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::link::generate_keypair;
+    use std::thread;
+
+    #[test]
+    fn pairing_gives_both_sides_the_same_code_and_reachable_addresses() {
+        let (a, b) = (generate_keypair().unwrap(), generate_keypair().unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let b2 = b.clone();
+        let server = thread::spawn(move || pair_accept(&listener, &b2, 1111));
+        let at_a = pair_connect(addr, &a, 2222).unwrap();
+        let at_b = server.join().unwrap().unwrap();
+
+        assert_eq!(at_a.code, at_b.code);
+        assert_eq!(at_a.key, b.public);
+        assert_eq!(at_b.key, a.public);
+        assert_eq!(at_a.address, "127.0.0.1:1111".parse().unwrap());
+        assert_eq!(at_b.address, "127.0.0.1:2222".parse().unwrap());
+    }
+
+    #[test]
+    fn ping_reaches_the_pinned_peer_and_strangers_are_refused() {
+        let (a, b, stranger) = (
+            generate_keypair().unwrap(),
+            generate_keypair().unwrap(),
+            generate_keypair().unwrap(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (b2, a_pub) = (b.clone(), a.public.clone());
+        let server = thread::spawn(move || {
+            let results: Vec<_> = (0..2)
+                .map(|_| serve_one(listener.accept().unwrap().0, &b2, &a_pub, 1111))
+                .collect();
+            results
+        });
+
+        assert!(ping(addr, &a, &b.public, 2222).unwrap() < TIMEOUT);
+        assert!(ping(addr, &stranger, &b.public, 2222).is_err());
+
+        let results = server.join().unwrap();
+        assert!(results[0].is_ok());
+        assert!(matches!(results[1], Err(Error::UnknownPeer(_))));
+    }
+
+    #[test]
+    fn resolves_with_and_without_port() {
+        assert_eq!(
+            resolve("127.0.0.1", 58710).unwrap(),
+            "127.0.0.1:58710".parse().unwrap()
+        );
+        assert_eq!(
+            resolve("127.0.0.1:9", 58710).unwrap(),
+            "127.0.0.1:9".parse().unwrap()
+        );
+    }
+}
