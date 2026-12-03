@@ -113,6 +113,9 @@ pub struct HostSlot {
     pub paired: bool,
     /// Bus type code as reported by the device (observed `5` for Bolt).
     pub bus: u8,
+    /// Identity of the receiver this channel was paired with (6 bytes from
+    /// the host descriptor), `None` if empty or not readable.
+    pub receiver: Option<[u8; 6]>,
 }
 
 /// Parses a Hosts Info `getHostInfo(host)` reply:
@@ -122,7 +125,22 @@ pub fn parse_host_slot(params: &[u8]) -> HostSlot {
         host: params[0],
         paired: params[1] == 1,
         bus: params[2],
+        receiver: None,
     }
+}
+
+/// Descriptor type observed for channels paired with a Bolt receiver.
+const DESCRIPTOR_RECEIVER: [u8; 2] = [0xa0, 0x01];
+
+/// Parses a Hosts Info `getHostDescriptor(host, 0)` reply:
+/// `[host, 0xa0, 0x01, 6 receiver bytes, ...]`. Returns the 6 bytes that
+/// identify the receiver the channel was paired with, or `None` for another
+/// descriptor type.
+pub fn parse_host_descriptor(params: &[u8]) -> Option<[u8; 6]> {
+    if params.get(1..3)? != DESCRIPTOR_RECEIVER {
+        return None;
+    }
+    params.get(3..9)?.try_into().ok()
 }
 
 /// A device reachable at a given index, with a cache of resolved features.
@@ -273,7 +291,20 @@ impl<T: Transport> Device<'_, T> {
         let count = self.host_info()?.count;
         let fi = self.require(id::HOSTS_INFO)?;
         (0..count)
-            .map(|host| Ok(parse_host_slot(self.call(fi, 1, &[host])?.params())))
+            .map(|host| {
+                let mut slot = parse_host_slot(self.call(fi, 1, &[host])?.params());
+                if slot.paired {
+                    // Not every device may offer descriptors: unknown, not fatal.
+                    slot.receiver = match self.call(fi, 2, &[host, 0]) {
+                        Ok(reply) => parse_host_descriptor(reply.params()),
+                        Err(e) => {
+                            tracing::debug!(host, error = %e, "no host descriptor");
+                            None
+                        }
+                    };
+                }
+                Ok(slot)
+            })
             .collect()
     }
 
@@ -461,10 +492,26 @@ mod tests {
             HostSlot {
                 host: 0,
                 paired: true,
-                bus: 5
+                bus: 5,
+                receiver: None,
             }
         );
         assert!(!parse_host_slot(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x18]).paired);
+    }
+
+    #[test]
+    fn parses_real_host_descriptor() {
+        // Real MX Keys S getHostDescriptor(0, 0) reply.
+        assert_eq!(
+            parse_host_descriptor(&[0x00, 0xa0, 0x01, 0x1b, 0xea, 0x03, 0x88, 0x54, 0xe8, 0x00]),
+            Some([0x1b, 0xea, 0x03, 0x88, 0x54, 0xe8])
+        );
+        // Unknown descriptor type: no receiver identity.
+        assert_eq!(
+            parse_host_descriptor(&[0x00, 0xb0, 0x01, 1, 2, 3, 4, 5, 6]),
+            None
+        );
+        assert_eq!(parse_host_descriptor(&[0x00, 0xa0]), None);
     }
 
     #[test]

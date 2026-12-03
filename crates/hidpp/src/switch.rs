@@ -2,7 +2,9 @@
 //!
 //! Switching to a channel without a paired host leaves the user without
 //! input, so a switch is only allowed when every target device confirms
-//! that the target channel is paired.
+//! that the target channel is paired. A channel paired with the receiver
+//! the device is using now is refused too: it cannot lead to another
+//! computer, and after an unpair it is a stale entry nothing answers on.
 
 use crate::device::{HostInfo, HostSlot};
 
@@ -40,6 +42,11 @@ pub enum SwitchError {
     Unverifiable { device: String, channel: u8 },
     #[error("channel {channel} has no paired host on {device}; refusing to switch")]
     NotPaired { device: String, channel: u8 },
+    #[error(
+        "channel {channel} on {device} is paired with the receiver it is using now, \
+         so it does not lead to another computer; refusing to switch"
+    )]
+    SameReceiver { device: String, channel: u8 },
 }
 
 /// Validates switching every candidate to `channel` (1-based, as printed on
@@ -62,12 +69,13 @@ pub fn plan<'a>(
             });
         }
         let to = channel - 1;
-        let paired = c
-            .slots
-            .as_ref()
-            .and_then(|slots| slots.iter().find(|s| s.host == to))
-            .map(|s| s.paired);
-        match paired {
+        let slot_of = |host: u8| {
+            c.slots
+                .as_ref()
+                .and_then(|slots| slots.iter().find(|s| s.host == host))
+        };
+        let target = slot_of(to);
+        match target.map(|s| s.paired) {
             None => {
                 return Err(SwitchError::Unverifiable {
                     device: c.name.to_owned(),
@@ -83,6 +91,14 @@ pub fn plan<'a>(
             Some(true) => {}
         }
         if c.host.current != to {
+            let current = slot_of(c.host.current).and_then(|s| s.receiver);
+            let wanted = target.and_then(|s| s.receiver);
+            if current.is_some() && current == wanted {
+                return Err(SwitchError::SameReceiver {
+                    device: c.name.to_owned(),
+                    channel,
+                });
+            }
             moves.push(Move {
                 name: c.name,
                 from: c.host.current,
@@ -106,6 +122,7 @@ mod tests {
                     host: i as u8,
                     paired: p,
                     bus: 5,
+                    receiver: None,
                 })
                 .collect(),
         )
@@ -201,6 +218,67 @@ mod tests {
         let moves = plan(&c, 2).unwrap();
         assert_eq!(moves.len(), 1);
         assert_eq!(moves[0].name, "MX Master 3S");
+    }
+
+    const RECEIVER_A: [u8; 6] = [0x1b, 0xea, 0x03, 0x88, 0x54, 0xe8];
+    const RECEIVER_B: [u8; 6] = [0xb9, 0x4e, 0xe2, 0x97, 0x0c, 0xc3];
+
+    /// Real state after pairing on channel 3 and unpairing it again:
+    /// channel 3 still names receiver A, like channel 1.
+    fn stale_candidate(name: &str) -> SwitchCandidate<'_> {
+        let receivers = [RECEIVER_A, RECEIVER_B, RECEIVER_A];
+        SwitchCandidate {
+            name,
+            host: HostInfo {
+                count: 3,
+                current: 0,
+            },
+            slots: Some(
+                receivers
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| HostSlot {
+                        host: i as u8,
+                        paired: true,
+                        bus: 5,
+                        receiver: Some(*r),
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
+    #[test]
+    fn refuses_channel_paired_with_the_current_receiver() {
+        let c = [
+            stale_candidate("MX Keys S"),
+            stale_candidate("MX Master 3S"),
+        ];
+        assert_eq!(
+            plan(&c, 3).unwrap_err(),
+            SwitchError::SameReceiver {
+                device: "MX Keys S".into(),
+                channel: 3
+            }
+        );
+        assert_eq!(
+            SwitchError::SameReceiver {
+                device: "MX Keys S".into(),
+                channel: 3
+            }
+            .to_string(),
+            "channel 3 on MX Keys S is paired with the receiver it is using now, \
+             so it does not lead to another computer; refusing to switch"
+        );
+    }
+
+    #[test]
+    fn allows_channel_paired_with_another_receiver() {
+        let c = [
+            stale_candidate("MX Keys S"),
+            stale_candidate("MX Master 3S"),
+        ];
+        assert_eq!(plan(&c, 2).unwrap().len(), 2);
     }
 
     #[test]

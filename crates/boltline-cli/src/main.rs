@@ -40,7 +40,8 @@ enum Command {
     /// Switch every Easy-Switch device (keyboard and mouse) to another channel.
     ///
     /// Refuses unless every device confirms that the target channel has a
-    /// paired host.
+    /// paired host, and refuses a channel paired with the receiver the
+    /// devices are using now (it cannot lead to another computer).
     Switch {
         /// Target channel, as printed on the device (1-3).
         channel: u8,
@@ -55,7 +56,7 @@ enum Command {
     /// Easy-Switch key, move the other devices on the same receiver too.
     ///
     /// A device follows only if every other device confirms that the target
-    /// channel has a paired host. Runs until interrupted (Ctrl+C); if the
+    /// channel has a paired host that is not the receiver it uses now. Runs until interrupted (Ctrl+C); if the
     /// receiver is missing or unplugged, it waits and looks for it again.
     Daemon {
         /// Report what would be switched without switching.

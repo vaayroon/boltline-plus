@@ -8,6 +8,7 @@ Delivery: ask-on-risk. Test runner: `cargo test --workspace`.
 - S3: Agreed approach (proposal accepted with "adelante con la nueva feature"): "Empezaría por la parte de solo lectura del receptor y el diseño, y la prueba real de emparejamiento iría con tu confirmación, usando el canal 3 libre."
 - S4: Clean-room, verbatim from CLAUDE.md: "Úsalos para entender el protocolo, pero escribe una implementación propia. Ojo: Solaar es GPL; si copiamos código o estructura de forma directa, el proyecto tendría que ser GPL. Avísame si algo nos acerca a eso." Protocol facts go to `docs/protocolo.md` first; code is written from that document.
 - S5: "Documenta en `docs/protocolo.md` lo que aprendas del protocolo (mensajes, funciones, respuestas reales de mis dispositivos)."
+- S6: User accepted ("adelante!") the proposal: "rechazar un canal de destino que apunte al mismo receptor que el canal actual", for `switch` and the daemon, read-only detection via Hosts Info descriptors; device-side delete deferred.
 - Assumption: CLI shape to be proposed after the protocol research (e.g. `boltline pair`, `boltline unpair <device>`).
 
 ## Tasks
@@ -15,6 +16,7 @@ Delivery: ask-on-risk. Test runner: `cargo test --workspace`.
 - [x] T2 (S1, S5) read-only receiver info needed for pairing — no code needed: flags register 0x00 already reads `00 01 00` (wireless on); slots come from existing 0xB5 reads
 - [x] T3 (S1, S2, S3) discovery + pairing in `hidpp` with unit tests from documented layouts; `boltline pair`; real test after confirmation — inline — commits 392c40d, 8d1b8d1, f092846, 04919ce (docs)
 - [x] T4 (S1, S2) unpair in `hidpp`; `boltline unpair`; real test after confirmation — inline — commits 99004ad, 23ae41a (docs)
+- [ ] T5 (S2, S6) refuse switching to a channel paired with the current receiver (switch + daemon) — inline — Risk: items 2, 3 (safety guard shared by switch and daemon)
 
 ## Log
 - L1 (2026-12-03): User: "adelante con la nueva feature", accepting the proposal to start Bolt pairing with the read-only receiver side and design, and a confirmed real test on the free channel 3.
@@ -28,3 +30,4 @@ Delivery: ask-on-risk. Test runner: `cargo test --workspace`.
 - L9 (2026-12-03): User: "probamos teclado tambien". Keyboard channel 3 confirmed empty (`switch 3 --dry-run` refused). User ran `echo yes | boltline -vv pair --timeout 60`, held key 3, typed passkey 271821 + Enter: paired in slot 2 (auth 01, entropy 20). Capture documented. Pending: user returns keyboard to channel 1, then unpair slot 2 after confirmation.
 - L10 (2026-12-03): User: "ya está en el canal 1, adelante". `boltline list` confirmed keyboard on channel 1 (slot 1); `boltline -vv unpair 2 --yes` removed the keyboard's slot 2 (same frames as the mouse). Receiver back to slots 1 and 3. Finding: `boltline switch 3 --dry-run` now accepts channel 3 for keyboard and mouse ("host paired") although no receiver answers there; it refused it for the keyboard before the test. Device-side host record survives unpair. Documented in docs/protocolo.md and README limitations. Open: how to make the switch/daemon safety check robust (decision pending).
 - L11 (2026-12-03): User: "lo investigamos antes en esta misma rama". Read-only probe (temporary example, deleted): Hosts Info descriptors show channel 3 (stale) carries the same 6 bytes as channel 1 (receiver A); not the 0xFB serial. Research worker (Solaar e7304c4, logiops d3a6685, kernel; facts only, clones deleted): no public device-side delete for 0x1815; functions 5+ unconfirmed. Proposal: refuse a target channel whose descriptor equals the current channel's (same receiver, never another computer). Device-side delete deferred until a capture exists. Decision pending.
+- L12 (2026-12-03): User: "adelante!" for the same-receiver rule. T5: RED (compile: no `receiver` field, `parse_host_descriptor`, `SameReceiver`), GREEN after implementation; daemon fixtures now include descriptor replies; new daemon test for the stale channel. `cargo test --workspace` 73 passed, clippy/fmt clean. Hardware dry-run pending: both devices were offline (asleep).

@@ -474,6 +474,12 @@ device, and none of them clears the device side after unpairing. A delete
 function may exist at a higher index; it is unconfirmed and must not be
 called without a capture (for example from Options+ on Windows).
 
+Safety rule built on this (`hidpp::switch::plan`, used by `boltline
+switch` and `boltline daemon`): a target channel whose descriptor names the
+same receiver as the device's current channel is refused, since it cannot
+lead to another computer. If either descriptor is missing or of another
+type, the rule does not apply and only the "paired" check remains.
+
 ### Open questions
 
 Error values in `0x53`/`0x54` (only `00` seen), the full set of `0x54`

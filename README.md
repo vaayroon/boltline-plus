@@ -6,7 +6,8 @@ Linux, written in Rust. Windows support is planned.
 - `boltline list`: receivers, devices, battery and current Easy-Switch channel.
 - `boltline features <device>`: HID++ 2.0 features of a device.
 - `boltline switch <channel>`: move keyboard and mouse to another channel
-  (refused if the channel has no paired host).
+  (refused if the channel has no paired host, or if it is paired with the
+  receiver they are using now).
 - `boltline daemon`: when one device changes channel with its Easy-Switch
   key, the others follow.
 - `boltline pair`: pair a device in pairing mode with the Bolt receiver
@@ -51,8 +52,10 @@ Protocol notes: `docs/protocolo.md`.
   of replacing the first; `boltline unpair` removes the one you no longer
   use.
 - After `boltline unpair`, the device still believes the channel it was
-  paired on has a host, so `boltline switch` and `boltline daemon` accept
-  that channel even though nothing answers there.
+  paired on has a host. `boltline switch` and `boltline daemon` refuse a
+  channel paired with the receiver the device is using now, which covers
+  this case on the same computer; they cannot tell whether another
+  computer's receiver is still there or switched on.
 
 ## License
 
