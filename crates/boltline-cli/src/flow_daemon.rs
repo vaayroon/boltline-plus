@@ -151,12 +151,15 @@ struct State {
     /// False right after a switch or an entry, until the pointer moves away
     /// from the edge: one crossing gives one switch.
     armed: bool,
-    own: Local,
 }
 
-fn run(session: &Session, events: &Receiver<Event>, edge: Edge, mut own: Local, dry_run: bool) {
+fn run(session: &Session, events: &Receiver<Event>, edge: Edge, own: Local, dry_run: bool) {
+    // Looking devices up takes seconds (HID timeouts on devices that are
+    // away): never on the thread that watches the pointer and answers
+    // entries, or the answers come too late.
+    let s = session.clone();
+    std::thread::spawn(move || refresh_loop(&s, own));
     let mut desktop_problem = Notice::default();
-    let mut receivers_at = Instant::now();
     loop {
         let mut pointer = match open_desktop() {
             Ok(p) => p,
@@ -181,35 +184,31 @@ fn run(session: &Session, events: &Receiver<Event>, edge: Edge, mut own: Local, 
             screens: Vec::new(),
             screens_at: Instant::now() - SCREENS_EVERY,
             armed: true,
-            own: own.clone(),
         });
         loop {
             if let Err(e) = step(session, events, pointer.as_mut(), &mut state) {
                 println!("Flow: desktop lost ({e}); looking for it again.");
                 break;
             }
-            if receivers_at.elapsed() >= RECEIVERS_EVERY {
-                receivers_at = Instant::now();
-                let st = state.as_mut().expect("set above");
-                refresh_receivers(session, st);
-                own.clone_from(&st.own);
-            }
             std::thread::sleep(POLL);
         }
     }
 }
 
-/// Looks up this computer's receivers again and tells the peer when they
-/// changed. Devices away on the other computer report nothing: the last
-/// known list is kept.
-fn refresh_receivers(session: &Session, state: &mut State) {
-    let Ok(backend) = HidBackend::new() else {
-        return;
-    };
-    let found = local_info(&backend);
-    if !found.routes.is_empty() && found != state.own {
-        state.own = found.clone();
-        session.set_own(found);
+/// Looks up this computer's receivers and routes again from time to time
+/// and tells the peer when they changed. Devices away on the other computer
+/// report nothing: the last known lists are kept.
+fn refresh_loop(session: &Session, mut own: Local) {
+    loop {
+        std::thread::sleep(RECEIVERS_EVERY);
+        let Ok(backend) = HidBackend::new() else {
+            continue;
+        };
+        let found = local_info(&backend);
+        if !found.routes.is_empty() && found != own {
+            own = found.clone();
+            session.set_own(found);
+        }
     }
 }
 
@@ -412,7 +411,6 @@ mod tests {
             screens: fake.screens().unwrap(),
             screens_at: Instant::now(),
             armed: true,
-            own: Local::default(),
         });
         drain(&session, &events, Some(&mut fake), &mut state);
         session.stop();
@@ -473,7 +471,6 @@ mod tests {
             screens: fake.screens().unwrap(),
             screens_at: Instant::now(),
             armed: true,
-            own: Local::default(),
         });
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
