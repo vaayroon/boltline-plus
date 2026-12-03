@@ -21,8 +21,10 @@ systemctl --user enable --now boltline-daemon.service   # optional: Easy-Switch 
 ```
 
 After an upgrade, run `systemctl --user restart boltline-daemon.service`
-if you enabled it. The package installs a udev rule so `boltline` works without root. Unplug
-and replug the receiver if `boltline list` finds no devices.
+if you enabled it. The package installs a udev rule so `boltline` works without root:
+members of the `plugdev` group can use the Bolt receiver even before logging in, so the
+daemon works from boot. Unplug and replug the receiver after installing or upgrading, and if
+`boltline list` finds no devices.
 
 ## Build from source
 

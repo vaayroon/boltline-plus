@@ -1,11 +1,20 @@
-# BoltLine+: give the user logged in at the local seat read/write access to
-# Logitech HID++ interfaces, without root.
+# BoltLine+: access to Logitech HID++ interfaces without root.
 #
 # The file name must sort before 73-seat-late.rules so that the "uaccess"
 # tag is applied by systemd-logind.
 
-# Logitech USB devices (Bolt/Unifying receivers, wired devices).
-SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", TAG+="uaccess"
+# Bolt receiver: only USB interface 2 carries HID++. Interfaces 0, 1 and 3
+# carry keyboard and mouse input and are left root-only, so no user process
+# can read keystrokes through them. Members of "plugdev" get access even
+# without a login session (the daemon starts at boot when lingering is
+# enabled); "uaccess" keeps access for the user at the local seat.
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", ENV{ID_BUS}=="", IMPORT{builtin}="usb_id"
+SUBSYSTEM=="hidraw", ENV{ID_VENDOR_ID}=="046d", ENV{ID_MODEL_ID}=="c548", ENV{ID_USB_INTERFACE_NUM}=="02", GROUP="plugdev", MODE="0660", TAG+="uaccess"
 
-# Logitech devices connected directly over Bluetooth (bus 0005).
+# Other Logitech USB devices (Unifying receivers, wired devices): the user
+# at the local seat.
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", ATTRS{idProduct}!="c548", TAG+="uaccess"
+
+# Logitech devices connected directly over Bluetooth (bus 0005). Input and
+# HID++ share one node, so only the user at the local seat gets access.
 SUBSYSTEM=="hidraw", KERNELS=="0005:046D:*", TAG+="uaccess"
