@@ -379,6 +379,12 @@ impl<'a, T: Transport> Session<'a, T> {
         self.channel.request(&cancel_pairing()?).map(drop)
     }
 
+    /// Removes the device in `slot` from the receiver. Returns once the
+    /// receiver acknowledges the write.
+    pub fn unpair(&mut self, slot: u8) -> Result<(), Error> {
+        self.channel.request(&unpair(slot)?).map(drop)
+    }
+
     /// Waits up to `timeout` for the next pairing-related event. Returns
     /// `None` on timeout; other messages are skipped.
     pub fn next_event(&mut self, timeout: Duration) -> Result<Option<Event>, Error> {
@@ -701,6 +707,32 @@ mod tests {
             let mut ch = Channel::new(mock).with_timeout(Duration::from_millis(50));
 
             let err = Session::new(&mut ch).start_discovery(30).unwrap_err();
+
+            assert!(matches!(err, Error::Protocol(_)));
+        }
+
+        #[test]
+        fn unpairs_a_slot() {
+            let mut mock = MockTransport::default();
+            mock.reads.push_back(raw(&[0x11, 0xFF, 0x82, 0xC1]));
+            let mut ch = Channel::new(mock).with_timeout(Duration::from_millis(50));
+
+            Session::new(&mut ch).unpair(2).unwrap();
+
+            let mut expected = vec![0x11, 0xFF, 0x82, 0xC1, 0x03, 0x02];
+            expected.resize(20, 0);
+            assert_eq!(ch.transport().written, vec![expected]);
+        }
+
+        #[test]
+        fn unpair_error_is_returned() {
+            let mut mock = MockTransport::default();
+            // HID++ 1.0 error on register 0xC1 (long write).
+            mock.reads
+                .push_back(raw(&[0x10, 0xFF, 0x8F, 0x82, 0xC1, 0x03]));
+            let mut ch = Channel::new(mock).with_timeout(Duration::from_millis(50));
+
+            let err = Session::new(&mut ch).unpair(6).unwrap_err();
 
             assert!(matches!(err, Error::Protocol(_)));
         }

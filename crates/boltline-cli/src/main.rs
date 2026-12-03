@@ -2,7 +2,6 @@
 
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
-use hidpp::Channel;
 use hidpp::device::{Battery, ChargingStatus, Device, HostInfo, Presence};
 use hidpp::discovery::{DeviceDetails, DeviceEntry, Node, devices, discover};
 use hidpp::feature;
@@ -11,6 +10,7 @@ use hidpp::receiver::ReceiverKind;
 use hidpp::switch::{SwitchCandidate, plan};
 use hidpp::sync::{Event, Follower, TrackedDevice, watch};
 use hidpp::transport::hidapi::{HidBackend, HidapiTransport};
+use hidpp::{Channel, RECEIVER_INDEX};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -73,6 +73,17 @@ enum Command {
         #[arg(long, default_value_t = 30)]
         timeout: u8,
     },
+    /// Remove a device from its Bolt receiver.
+    ///
+    /// The device stops working on the Easy-Switch channel paired with this
+    /// receiver until it is paired again. Asks for confirmation.
+    Unpair {
+        /// Device to remove: number shown by `list` or part of its name.
+        device: String,
+        /// Do not ask for confirmation.
+        #[arg(short, long)]
+        yes: bool,
+    },
 }
 
 fn init_tracing(verbose: u8) {
@@ -102,6 +113,7 @@ fn main() -> anyhow::Result<()> {
         } => switch(channel, dry_run, yes),
         Command::Daemon { dry_run } => daemon(dry_run),
         Command::Pair { timeout } => pair(timeout),
+        Command::Unpair { device, yes } => unpair(&device, yes),
     }
 }
 
@@ -616,13 +628,53 @@ fn print_passkey(device: &DiscoveredDevice, passkey: &str) {
 }
 
 fn confirm_pair(device: &DiscoveredDevice) -> anyhow::Result<bool> {
-    use std::io::Write;
     println!(
         "{} will be paired with this receiver on its selected Easy-Switch channel,",
         device.name
     );
     println!("replacing the host stored on that channel.");
-    print!("Type 'yes' to pair: ");
+    confirm_yes("Type 'yes' to pair: ")
+}
+
+fn unpair(selector: &str, yes: bool) -> anyhow::Result<()> {
+    let backend = backend()?;
+    let nodes = discover(&backend);
+    let entries = devices(&nodes);
+    let entry = select(&entries, selector)?;
+    let on_bolt = nodes.iter().any(|n| {
+        matches!(n, Node::Receiver {
+            interface,
+            kind: Some(ReceiverKind::Bolt),
+            ..
+        } if interface.path() == entry.address.interface.path())
+    });
+    if entry.address.index == RECEIVER_INDEX || !on_bolt {
+        bail!("{} is not paired with a Bolt receiver", entry.name);
+    }
+    let slot = entry.address.index;
+    println!(
+        "{} will be removed from slot {slot} of the receiver. It stops working",
+        entry.name
+    );
+    println!("on the Easy-Switch channel paired with this receiver until it is paired again.");
+    if matches!(entry.presence, Presence::Online(_)) {
+        println!("It is connected now: you lose it on this computer right away.");
+    }
+    if !yes && !confirm_yes("Type 'yes' to unpair: ")? {
+        println!("Cancelled.");
+        return Ok(());
+    }
+    let mut ch = Channel::new(backend.open(&entry.address.interface)?);
+    Session::new(&mut ch)
+        .unpair(slot)
+        .with_context(|| format!("cannot unpair {}", entry.name))?;
+    println!("Unpaired {} from receiver slot {slot}.", entry.name);
+    Ok(())
+}
+
+fn confirm_yes(prompt: &str) -> anyhow::Result<bool> {
+    use std::io::Write;
+    print!("{prompt}");
     std::io::stdout().flush()?;
     let mut answer = String::new();
     std::io::stdin().read_line(&mut answer)?;

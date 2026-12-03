@@ -9,6 +9,11 @@ Linux, written in Rust. Windows support is planned.
   (refused if the channel has no paired host).
 - `boltline daemon`: when one device changes channel with its Easy-Switch
   key, the others follow.
+- `boltline pair`: pair a device in pairing mode with the Bolt receiver
+  (select the Easy-Switch channel and hold its key until the light blinks
+  fast; asks before pairing and shows the passkey to type or click).
+- `boltline unpair <device>`: remove a device from its Bolt receiver (asks
+  first).
 
 ## Install (Debian, Ubuntu)
 
@@ -42,6 +47,9 @@ Protocol notes: `docs/protocolo.md`.
 - `boltline daemon` follows the keyboard's Easy-Switch keys. The MX Master 3S
   Easy-Switch button sends no notification, so pressing it moves only the
   mouse. Use the keyboard keys to move both. Details in `docs/protocolo.md`.
+- Pairing a device the receiver already knows adds a second entry instead
+  of replacing the first; `boltline unpair` removes the one you no longer
+  use. Keyboard pairing (typed passkey) is not tested on hardware yet.
 
 ## License
 
