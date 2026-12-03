@@ -15,6 +15,8 @@ Linux, written in Rust. Windows support is planned.
   fast; asks before pairing and shows the passkey to type or click).
 - `boltline unpair <device>`: remove a device from its Bolt receiver (asks
   first).
+- `boltline desktop`: desktop backend, screens and pointer position
+  (read-only; groundwork for Flow; supported: Qtile on X11 and Wayland).
 
 ## Install (Debian, Ubuntu)
 

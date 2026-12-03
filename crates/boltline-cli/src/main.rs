@@ -75,6 +75,10 @@ enum Command {
         #[arg(long, default_value_t = 30)]
         timeout: u8,
     },
+    /// Show the desktop backend, the screens and the pointer position.
+    ///
+    /// Read-only. Supported desktops: Qtile (X11 and Wayland).
+    Desktop,
     /// Remove a device from its Bolt receiver.
     ///
     /// The device stops working on the Easy-Switch channel paired with this
@@ -116,6 +120,7 @@ fn main() -> anyhow::Result<()> {
         Command::Daemon { dry_run } => daemon(dry_run),
         Command::Pair { timeout } => pair(timeout),
         Command::Unpair { device, yes } => unpair(&device, yes),
+        Command::Desktop => desktop_info(),
     }
 }
 
@@ -684,6 +689,28 @@ fn unpair(selector: &str, yes: bool) -> anyhow::Result<()> {
         .with_context(|| format!("cannot unpair {}", entry.name))?;
     println!("Unpaired {} from receiver slot {slot}.", entry.name);
     Ok(())
+}
+
+#[cfg(unix)]
+fn desktop_info() -> anyhow::Result<()> {
+    use desktop::Pointer;
+    let mut pointer = desktop::qtile::Qtile::from_env()
+        .context("no supported desktop found (supported: Qtile)")?;
+    println!("Backend: {}", pointer.name()?);
+    for (i, s) in pointer.screens()?.iter().enumerate() {
+        println!(
+            "  screen {i}: {}x{} at ({}, {})",
+            s.width, s.height, s.x, s.y
+        );
+    }
+    let (x, y) = pointer.position()?;
+    println!("Pointer: ({x}, {y})");
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn desktop_info() -> anyhow::Result<()> {
+    bail!("no desktop backend for this operating system yet")
 }
 
 fn confirm_yes(prompt: &str) -> anyhow::Result<bool> {

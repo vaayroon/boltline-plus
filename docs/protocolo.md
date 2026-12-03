@@ -484,3 +484,27 @@ type, the rule does not apply and only the "paired" check remains.
 
 Error values in `0x53`/`0x54` (only `00` seen), the full set of `0x54`
 status values, and timeout units.
+
+## Qtile IPC (desktop backend for Flow)
+
+Qtile 0.37.1, read from its sources (`libqtile/ipc.py`,
+`libqtile/command/interface.py`) and tested on PC1 (Qtile on X11).
+
+- Socket: `$XDG_CACHE_HOME/qtile/qtilesocket.<display>`, where the display
+  is `WAYLAND_DISPLAY`, else `DISPLAY`, else `wayland-0` or `:0` if present.
+  Old sockets of past sessions stay in the directory and refuse
+  connections.
+- One request per connection: the client sends JSON
+  `[selectors, command, args, kwargs, lifted]`, shuts down its write side,
+  and reads the JSON reply `[status, result]` (`0` success, `1` error, `2`
+  exception).
+- `lifted` must be `true` from JSON: with `false`, commands that are not
+  bound methods (such as `eval`) fail inside Qtile on the argument list and
+  the reply is empty.
+- `get_screens` (root): list of `{index, group, x, y, width, height, gaps}`.
+  PC1: three 1920x1080 screens at x = 1920, 0, 3840.
+- `eval` (root) returns the `repr` of the value as text:
+  `self.core.get_mouse_position()` gives `"(2725, 428)"`, `self.core.name`
+  gives `"x11"` (or `"wayland"`), `self.core.warp_pointer(x, y)` moves the
+  pointer. Both backends implement these two core methods.
+- A position query takes about 0.5 ms (median of 200, p95 0.9 ms).

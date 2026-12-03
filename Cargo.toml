@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/hidpp", "crates/boltline-cli"]
+members = ["crates/hidpp", "crates/desktop", "crates/boltline-cli"]
 
 [workspace.package]
 version = "0.2.0"
@@ -11,6 +11,8 @@ license = "Apache-2.0"
 
 [workspace.dependencies]
 hidpp = { path = "crates/hidpp" }
+desktop = { path = "crates/desktop" }
+serde_json = "1.0"
 hidapi = "2.6"
 thiserror = "2.0"
 anyhow = "1.0"
