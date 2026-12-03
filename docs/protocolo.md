@@ -453,6 +453,27 @@ paired host (Hosts Info `0x1815`), although no receiver answers there:
 the mouse, while before the test it refused it for the keyboard. Our
 "paired host" check therefore cannot tell a stale channel from a live one.
 
+Hosts Info descriptors after the test (function 2, page 0), the same on
+keyboard and mouse:
+
+| host | descriptor page 0 |
+|---|---|
+| 0 (channel 1, receiver A) | `00 a0 01 1b ea 03 88 54 e8` |
+| 1 (channel 2, receiver B) | `01 a0 01 b9 4e e2 97 0c c3` |
+| 2 (channel 3, stale) | `02 a0 01 1b ea 03 88 54 e8` |
+
+The stale channel carries the same 6 bytes as channel 1: they identify the
+receiver the channel was paired with. They are not the receiver serial
+(register `0xFB` on receiver A reads the ASCII string `C69C50331E5AD4CA`).
+
+Public sources (Solaar `e7304c4`, logiops `d3a6685`, Linux
+`hid-logitech-hidpp.c`) document Hosts Info functions 0 (flags, host
+count), 1 (`getHostInfo`), 3 (`getHostFriendlyName`) and 4
+(`setHostFriendlyName`), but no function that deletes a host on the
+device, and none of them clears the device side after unpairing. A delete
+function may exist at a higher index; it is unconfirmed and must not be
+called without a capture (for example from Options+ on Windows).
+
 ### Open questions
 
 Error values in `0x53`/`0x54` (only `00` seen), the full set of `0x54`
