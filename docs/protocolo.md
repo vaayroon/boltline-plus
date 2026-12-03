@@ -292,7 +292,7 @@ sees the mouse arrive (`0x1d4b` event) and tells the daemon on the origin
 host over the network to move the keyboard. Needs host discovery and
 authenticated messages.
 
-## Bolt pairing (from public sources; discovery verified on hardware)
+## Bolt pairing (from public sources; discovery and mouse pairing verified on hardware)
 
 Protocol facts collected from the behaviour of Solaar (commit `e7304c4`) and
 logiops (commit `d3a6685`), both GPL, read for protocol facts only. Nothing
@@ -347,6 +347,10 @@ Mouse on its free channel 3, held in pairing mode; `boltline pair
   Mac").
 - Status `0x53` byte 3 is `00` while running and `01` once stopped by the
   cancel, with bytes 4-5 `00` (no error).
+- In a second run, the receiver kept announcing the device while waiting
+  (22 times in about 40 s), each time with the next sequence number
+  (`00`, `01`, ...) and its info and name again. Byte 19 of the info part
+  changes between announcements (`D8`..`DE`), probably signal strength.
 
 ### Pairing
 
@@ -355,9 +359,42 @@ Mouse on its free channel 3, held in pairing mode; `boltline pair
 | Pair | long write register `0xC1`: byte 4 `01`, byte 5 slot (`00`, believed to mean "receiver picks"), bytes 6-11 radio address from `0x4F`, byte 12 authentication byte from `0x4F`, byte 13 passkey entropy (20 for keyboards, 10 for mice; one source has them swapped) |
 | Cancel | long write register `0xC1` with byte 4 `02` |
 | Passkey | notification `0x4D`: bytes 4-9 = six ASCII digits |
-| Key press progress | notification `0x4E` (layout unknown) |
+| Key press progress | notification `0x4E`: byte 3 `00` started, `01` one key or click, `04` finished (verified, see below) |
 | Status | notification `0x54`: byte 3 `00` = in progress, `02` = paired (byte 11 = new slot), other = ended; error byte as in `0x53` |
 | Then | connection notification `0x41` for the new slot |
+
+### Mouse pairing, real capture (MX Master 3S, receiver A)
+
+Mouse on channel 3 in pairing mode; the receiver already had it in slot 3
+(paired on channel 1). `boltline pair`, answered "yes", passkey entered
+with mouse clicks. Discovery was still running when the pair write went
+out.
+
+```
+-> 11 FF 82 C1 01 00 95 8D 20 02 F9 D7 02 0A 00..     pair: slot 00, address, auth 02, entropy 10
+<- 10 FF 82 C1 00 00 00                               write ack
+<- 10 FF 53 02 00 00 00                               discovery ended (status 02, no error)
+<- 11 FF 54 00 00 95 8D 20 02 F9 D7 00 ..             pairing in progress
+<- 11 FF 4D 06 30 30 30 35 38 39 95 8D 20 02 F9 D7 .. passkey "000589"
+<- 11 FF 4E 00 95 8D 20 02 F9 D7 ..                   passkey entry started
+<- 11 FF 4E 01 95 8D 20 02 F9 D7 ..   (x10)           one per click
+<- 11 FF 4E 04 95 8D 20 02 F9 D7 ..                   both buttons: entry done
+<- 11 FF 54 02 00 95 8D 20 02 F9 D7 02 ..             paired, slot 2
+```
+
+- Slot `00` in the pair write let the receiver pick a slot: it chose the
+  free slot 2. Entropy 10 worked for a mouse.
+- `0x53` status `02` ended discovery when pairing started.
+- `0x54`: byte 3 status, byte 4 error (`00`), bytes 5-10 address, byte 11
+  slot.
+- `0x4D`: byte 3 `06` (number of digits), bytes 4-9 digits, bytes 10-15
+  address.
+- `0x4E`: byte 3 `00` = entry started, `01` = one key or click, `04` =
+  entry finished; bytes 4-9 address.
+- Pairing again a device the receiver already has **adds a new slot**:
+  afterwards the receiver listed the mouse twice, slot 2 (channel 3,
+  online) and slot 3 (its channel 1 pairing, offline while the mouse is
+  on channel 3).
 
 Entering the passkey:
 
@@ -374,7 +411,5 @@ slot is removed. The notification that follows is not confirmed (possibly
 
 ### Open questions
 
-Error byte position in `0x53`/`0x54`, entropy per device kind, meaning of
-slot `00`, full set of `0x54` status values, layout of `0x4E`, size of the
-discovery sequence number, timeout units, and what happens when pairing a
-device that this receiver already has on another channel.
+Error values in `0x53`/`0x54` (only `00` seen), keyboard entropy and
+passkey flow, the full set of `0x54` status values, and timeout units.
