@@ -40,13 +40,17 @@ pub enum Message {
         receivers: Vec<String>,
     },
     /// The pointer is coming to the receiver of this message through the
-    /// edge facing the sender, at `position` along it (0..=10000).
+    /// edge facing the sender, at `position` along it (0..=10000). `id`
+    /// pairs it with its answer.
     Enter {
+        id: u32,
         position: u16,
     },
-    /// Answer to `Enter`: the pointer is placed, the sender may switch the
-    /// devices.
-    Entered,
+    /// Answer to the `Enter` with the same `id`: the pointer is placed, the
+    /// sender may switch the devices.
+    Entered {
+        id: u32,
+    },
 }
 
 impl Message {
@@ -80,8 +84,11 @@ mod tests {
             Message::Ping
         );
         assert_eq!(
-            Message::decode(br#"{"type":"enter","position":5005}"#).unwrap(),
-            Message::Enter { position: 5005 }
+            Message::decode(br#"{"type":"enter","id":7,"position":5005}"#).unwrap(),
+            Message::Enter {
+                id: 7,
+                position: 5005
+            }
         );
         assert_eq!(
             Message::decode(

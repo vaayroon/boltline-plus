@@ -211,21 +211,36 @@ fn drain(
             Event::Connected { address } => println!("Flow: connected to {address}."),
             Event::Disconnected { reason } => println!("Flow: disconnected ({reason})."),
             Event::PeerReceivers(list) => tracing::debug!(?list, "flow: peer receivers"),
-            Event::Enter { position } => {
+            Event::Enter {
+                id,
+                position,
+                received,
+            } => {
+                if received.elapsed() >= flow::session::ENTER_TIMEOUT {
+                    println!("Flow: ignoring a late entry (the other computer gave up).");
+                    continue;
+                }
                 let (Some(p), Some(st)) = (pointer.as_deref_mut(), state.as_mut()) else {
                     tracing::debug!("flow: entry ignored, no desktop");
                     continue;
                 };
-                match edge::entry_point(&st.screens, st.edge, position, INSET) {
-                    Some((x, y)) => match p.warp(x, y) {
-                        Ok(()) => {
-                            st.armed = false;
-                            let _ = session.entered();
-                            println!("Flow: pointer comes in at ({x}, {y}).");
-                        }
-                        Err(e) => println!("Flow: cannot place the pointer: {e}"),
-                    },
-                    None => println!("Flow: no screens to place the pointer on."),
+                let Some((x, y)) = edge::entry_point(&st.screens, st.edge, position, INSET) else {
+                    println!("Flow: no screens to place the pointer on.");
+                    continue;
+                };
+                if st.dry_run {
+                    // No answer either: the other computer must not switch
+                    // towards a computer that only pretends.
+                    println!("Flow: pointer would come in at ({x}, {y}) [dry run].");
+                    continue;
+                }
+                match p.warp(x, y) {
+                    Ok(()) => {
+                        st.armed = false;
+                        let _ = session.entered(id);
+                        println!("Flow: pointer comes in at ({x}, {y}).");
+                    }
+                    Err(e) => println!("Flow: cannot place the pointer: {e}"),
                 }
             }
         }
@@ -300,4 +315,95 @@ fn cross(session: &Session, st: &State, position: u16) -> anyhow::Result<()> {
         .enter(position)
         .context("the other computer did not take the pointer")?;
     apply_moves(&backend, &targets, &moves)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fake {
+        warps: Vec<(i32, i32)>,
+    }
+
+    impl Pointer for Fake {
+        fn name(&mut self) -> Result<String, desktop::Error> {
+            Ok("fake".into())
+        }
+        fn position(&mut self) -> Result<(i32, i32), desktop::Error> {
+            Ok((500, 500))
+        }
+        fn screens(&mut self) -> Result<Vec<Screen>, desktop::Error> {
+            Ok(vec![Screen {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            }])
+        }
+        fn warp(&mut self, x: i32, y: i32) -> Result<(), desktop::Error> {
+            self.warps.push((x, y));
+            Ok(())
+        }
+    }
+
+    fn idle_session() -> Session {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let unused = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        Session::start(
+            l,
+            SessionConfig {
+                listen_port: 1,
+                peer_address: unused,
+                peer_key: vec![0xff; 32],
+                keys: flow::link::generate_keypair().unwrap(),
+                handshake_deadline: Duration::from_millis(200),
+            },
+            vec![],
+        )
+        .unwrap()
+        .0
+    }
+
+    fn entry(dry_run: bool, age: Duration) -> Vec<(i32, i32)> {
+        let session = idle_session();
+        let (tx, events) = std::sync::mpsc::channel();
+        tx.send(Event::Enter {
+            id: 1,
+            position: 5000,
+            received: Instant::now() - age,
+        })
+        .unwrap();
+        let mut fake = Fake { warps: vec![] };
+        let mut state = Some(State {
+            edge: Edge::Left,
+            dry_run,
+            screens: fake.screens().unwrap(),
+            screens_at: Instant::now(),
+            armed: true,
+            own_receivers: vec![],
+        });
+        drain(&session, &events, Some(&mut fake), &mut state);
+        session.stop();
+        fake.warps
+    }
+
+    /// Verifier probe (B1): a dry run never moves the pointer.
+    #[test]
+    fn dry_run_does_not_warp_on_enter() {
+        assert_eq!(entry(true, Duration::ZERO), vec![]);
+    }
+
+    #[test]
+    fn entry_places_the_pointer_inside_the_edge() {
+        assert_eq!(entry(false, Duration::ZERO), vec![(40, 540)]);
+    }
+
+    /// A late entry (its sender already gave up) is not acted on.
+    #[test]
+    fn stale_entry_is_ignored() {
+        assert_eq!(entry(false, flow::session::ENTER_TIMEOUT), vec![]);
+    }
 }

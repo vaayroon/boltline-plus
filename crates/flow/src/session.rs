@@ -8,7 +8,7 @@
 //! (`Enter`, answered by `Entered` once the pointer is placed).
 
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -57,9 +57,13 @@ pub enum Event {
         reason: String,
     },
     /// The peer sends the pointer here: place it at `position` (0..=10000)
-    /// on the edge facing the peer, then call [`Session::entered`].
+    /// on the edge facing the peer, then call [`Session::entered`] with `id`.
+    /// Skip it if `received` is older than [`ENTER_TIMEOUT`]: the peer has
+    /// given up and will not switch.
     Enter {
+        id: u32,
         position: u16,
+        received: Instant,
     },
     /// The peer reported its receivers.
     PeerReceivers(Vec<ReceiverId>),
@@ -87,7 +91,9 @@ struct Shared {
     last_seen: Mutex<Instant>,
     own_receivers: Mutex<Vec<ReceiverId>>,
     peer_receivers: Mutex<Vec<ReceiverId>>,
-    entered: Mutex<Option<Sender<()>>>,
+    /// The `Enter` waiting for its answer: its id and who waits.
+    entered: Mutex<Option<(u32, Sender<()>)>>,
+    next_enter: AtomicU32,
     handshakes: AtomicUsize,
     stopped: AtomicBool,
 }
@@ -125,6 +131,7 @@ impl Session {
             own_receivers: Mutex::new(own_receivers),
             peer_receivers: Mutex::new(Vec::new()),
             entered: Mutex::new(None),
+            next_enter: AtomicU32::new(1),
             handshakes: AtomicUsize::new(0),
             stopped: AtomicBool::new(false),
         });
@@ -166,17 +173,29 @@ impl Session {
                 "the other computer is not connected".into(),
             ));
         }
+        let id = self.shared.next_enter.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = mpsc::channel();
-        *lock(&self.shared.entered) = Some(tx);
-        self.shared.send(&Message::Enter { position })?;
-        let answer = rx.recv_timeout(ENTER_TIMEOUT);
-        *lock(&self.shared.entered) = None;
+        *lock(&self.shared.entered) = Some((id, tx));
+        let answer = self
+            .shared
+            .send(&Message::Enter { id, position })
+            .and_then(|()| {
+                rx.recv_timeout(ENTER_TIMEOUT)
+                    .map_err(|_| Error::Protocol("no answer".into()))
+            });
+        {
+            let mut waiting = lock(&self.shared.entered);
+            if waiting.as_ref().is_some_and(|(w, _)| *w == id) {
+                *waiting = None;
+            }
+        }
         answer.map_err(|_| Error::Protocol("the other computer did not place the pointer".into()))
     }
 
-    /// Tells the peer the pointer is placed (answer to [`Event::Enter`]).
-    pub fn entered(&self) -> Result<(), Error> {
-        self.shared.send(&Message::Entered)
+    /// Tells the peer the pointer is placed (answer to the [`Event::Enter`]
+    /// with this `id`).
+    pub fn entered(&self, id: u32) -> Result<(), Error> {
+        self.shared.send(&Message::Entered { id })
     }
 
     /// Stops all threads and closes the link.
@@ -225,6 +244,8 @@ impl Shared {
         })?;
         let address = link.stream().peer_addr()?;
         link.stream().set_read_timeout(Some(ALIVE))?;
+        // A stuck write must not hold the link (and `stop`) for long.
+        link.stream().set_write_timeout(Some(PING_EVERY))?;
         let (reader, writer) = link.split()?;
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let peer = decode_receivers(&hello.receivers);
@@ -343,10 +364,19 @@ fn read_loop(shared: &Arc<Shared>, mut reader: LinkReader, generation: u64) {
                 let _ = shared.send(&Message::Pong);
             }
             Message::Pong => {}
-            Message::Enter { position } => shared.event(Event::Enter { position }),
-            Message::Entered => {
-                if let Some(tx) = lock(&shared.entered).take() {
-                    let _ = tx.send(());
+            Message::Enter { id, position } => shared.event(Event::Enter {
+                id,
+                position,
+                received: Instant::now(),
+            }),
+            Message::Entered { id } => {
+                let mut waiting = lock(&shared.entered);
+                if waiting.as_ref().is_some_and(|(w, _)| *w == id) {
+                    if let Some((_, tx)) = waiting.take() {
+                        let _ = tx.send(());
+                    }
+                } else {
+                    tracing::debug!(id, "ignoring a late answer to an entry");
                 }
             }
             Message::Receivers { receivers } => {
@@ -450,11 +480,16 @@ mod tests {
         let b = p.b.0.clone();
         let placer = thread::spawn(move || {
             let e = next(&p.b.1);
-            b.entered().unwrap();
+            if let Event::Enter { id, .. } = e {
+                b.entered(id).unwrap();
+            }
             e
         });
         p.a.0.enter(5005).unwrap();
-        assert_eq!(placer.join().unwrap(), Event::Enter { position: 5005 });
+        assert!(matches!(
+            placer.join().unwrap(),
+            Event::Enter { position: 5005, .. }
+        ));
         p.a.0.stop();
         p.b.0.stop();
     }
@@ -536,5 +571,28 @@ mod tests {
         assert!(matches!(next(&brx), Event::Connected { .. }));
         a.stop();
         b.stop();
+    }
+
+    /// Verifier probe (B2): an `Entered` that arrives after its `Enter`
+    /// timed out must not approve the next one.
+    #[test]
+    fn a_late_entered_does_not_answer_the_next_enter() {
+        let p = start_pair(vec![], vec![]);
+        next(&p.a.1);
+        next(&p.b.1);
+        assert!(p.a.0.enter(1).is_err());
+        let Event::Enter { id: first, .. } = next(&p.b.1) else {
+            panic!("expected an entry");
+        };
+        let a = p.a.0.clone();
+        let second = thread::spawn(move || a.enter(2));
+        thread::sleep(Duration::from_millis(100));
+        p.b.0.entered(first).unwrap(); // late answer to #1; #2 never placed
+        assert!(
+            second.join().unwrap().is_err(),
+            "second enter satisfied by the late answer to the first"
+        );
+        p.a.0.stop();
+        p.b.0.stop();
     }
 }

@@ -269,4 +269,54 @@ mod tests {
         assert_eq!(Edge::Left.opposite(), Edge::Right);
         assert_eq!(Edge::Top.opposite(), Edge::Bottom);
     }
+
+    #[test]
+    fn probe_outer_edge_only_and_mapping() {
+        let two = [
+            Screen {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            Screen {
+                x: 1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+        ];
+        assert_eq!(crossing(&two, Edge::Left, (1920, 500)), None);
+        assert_eq!(crossing(&two, Edge::Right, (1919, 500)), None);
+        assert_eq!(crossing(&two, Edge::Left, (0, 0)), Some(0));
+        assert_eq!(crossing(&two, Edge::Left, (0, 1079)), Some(10000));
+        let p = crossing(&two, Edge::Left, (0, 540)).unwrap();
+        let one = [Screen {
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1440,
+        }];
+        assert_eq!(entry_point(&one, Edge::Right, p, 40), Some((2519, 720)));
+        // L-shape: the bottom of the shorter screen is not the outer edge.
+        let l = [
+            Screen {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            Screen {
+                x: 1920,
+                y: 0,
+                width: 1920,
+                height: 1440,
+            },
+        ];
+        assert_eq!(crossing(&l, Edge::Bottom, (500, 1079)), None);
+        assert!(crossing(&l, Edge::Bottom, (2000, 1439)).is_some());
+        // Entry on the bottom edge lands on the screen that touches it.
+        let (x, y) = entry_point(&l, Edge::Bottom, 0, 40).unwrap();
+        assert!(x >= 1920 && y == 1399, "({x}, {y})");
+    }
 }

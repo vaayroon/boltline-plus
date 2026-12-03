@@ -61,6 +61,10 @@ enum Command {
     /// channel has a paired host that is not the receiver it uses now. Runs
     /// until interrupted (Ctrl+C); if the receiver is missing or unplugged,
     /// it waits and looks for it again.
+    ///
+    /// With a paired computer (`boltline flow pair`, `boltline flow side`),
+    /// also Flow: at the screen edge facing that computer, keyboard and
+    /// mouse switch to it when its daemon answers (see docs/flow.md).
     Daemon {
         /// Report what would be switched without switching.
         #[arg(long)]

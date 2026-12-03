@@ -173,6 +173,14 @@ pub fn plan_to_peer<'a>(
     let mut moves = Vec::new();
     for c in candidates {
         let channel = peer_channel(c, peer_receivers)?;
+        if channel - 1 == c.host.current {
+            // The device is connected here, so its current receiver is this
+            // computer's: a peer claiming it is wrong, and skipping the
+            // device would move only part of them.
+            return Err(SwitchError::NoPeerChannel {
+                device: c.name.to_owned(),
+            });
+        }
         moves.extend(plan(std::slice::from_ref(c), channel)?);
     }
     Ok(moves)
@@ -335,9 +343,18 @@ mod tests {
     }
 
     #[test]
-    fn plan_to_peer_skips_devices_already_there() {
-        let c = [channels_to("k", 1, &[Some(RX_A), Some(RX_B)])];
-        assert_eq!(plan_to_peer(&c, &[RX_B]), Ok(vec![]));
+    fn plan_to_peer_refuses_when_the_peer_claims_the_current_receiver() {
+        // A device connected here uses this computer's receiver; a peer
+        // claiming it is wrong data, and skipping the device would move
+        // only part of them (verifier note N1).
+        let c = [
+            channels_to("k", 1, &[Some(RX_A), Some(RX_B)]),
+            channels_to("m", 0, &[Some(RX_B), Some(RX_A)]),
+        ];
+        assert_eq!(
+            plan_to_peer(&c, &[RX_B]),
+            Err(SwitchError::NoPeerChannel { device: "k".into() })
+        );
     }
 
     fn candidate<'a>(name: &'a str, current: u8, paired: &[bool]) -> SwitchCandidate<'a> {
@@ -557,5 +574,38 @@ mod tests {
         let mut k = with_receivers("K", 0, [A, B, A]);
         k.slots.as_mut().unwrap()[2].paired = false;
         assert!(matches!(plan(&[k], 3), Err(SwitchError::NotPaired { .. })));
+    }
+
+    #[test]
+    fn probe_plan_to_peer_never_moves_only_part_of_the_devices() {
+        let c = [
+            channels_to("MX Keys S", 0, &[Some(RX_A), None, None]),
+            channels_to("MX Master 3S", 0, &[Some(RX_A), Some(RX_B), None]),
+        ];
+        let r = plan_to_peer(&c, &[RX_A, RX_B]);
+        assert!(r.is_err(), "partial hand-over planned: {r:?}");
+    }
+
+    /// Verifier probe (S4): fallback with three channels.
+    #[test]
+    fn probe_fallback_with_three_channels() {
+        // Third channel paired over Bluetooth (no receiver identity): ignored.
+        assert_eq!(
+            peer_channel(&channels_to("k", 0, &[Some(RX_A), Some(RX_B), None]), &[]),
+            Ok(2)
+        );
+        // Current channel not 0.
+        assert_eq!(
+            peer_channel(&channels_to("k", 2, &[Some(RX_B), None, Some(RX_A)]), &[]),
+            Ok(1)
+        );
+        // Unknown current receiver: refuse.
+        let mut c = channels_to("k", 0, &[Some(RX_A), Some(RX_B), None]);
+        c.slots.as_mut().unwrap()[0].receiver = None;
+        assert!(peer_channel(&c, &[]).is_err());
+        // Peer list names a channel that is not paired: refuse.
+        let mut c = channels_to("k", 0, &[Some(RX_A), Some(RX_B), None]);
+        c.slots.as_mut().unwrap()[1].paired = false;
+        assert!(plan_to_peer(&[c], &[RX_B]).is_err());
     }
 }

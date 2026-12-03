@@ -52,8 +52,10 @@ current receiver), all devices or none.
 
 1. Pointer at the armed edge; the peer is connected (a message within 3 s).
 2. Plan the moves for all connected devices; any refusal stops here.
-3. Send `Enter { position }`; the peer places its pointer and answers
-   `Entered`. Without an answer within 1 s, nothing is switched.
+3. Send `Enter { id, position }`; the peer places its pointer and answers
+   `Entered { id }`. Without that answer within 1 s, nothing is switched.
+   A daemon in `--dry-run` only prints where the pointer would go and does
+   not answer, so the other computer never switches towards it.
 4. Change Host on each device.
 
 No input events travel over the network: the devices themselves move.
@@ -124,9 +126,11 @@ JSON inside the encrypted frames, so the set can grow:
   this computer's receiver identities in hex and may be absent.
 - `Receivers { receivers }`: the list changed.
 - `Ping`, `Pong`: liveness.
-- `Enter { position }`: the pointer comes to the receiving computer through
-  its edge facing the sender, at `position` (0..=10000).
-- `Entered`: answer to `Enter`, the pointer is placed.
+- `Enter { id, position }`: the pointer comes to the receiving computer
+  through its edge facing the sender, at `position` (0..=10000).
+- `Entered { id }`: answer to the `Enter` with the same `id`, the pointer is
+  placed. An answer with another id (late, after a timeout) is ignored, and
+  the receiver skips an `Enter` older than 1 s.
 - Clipboard messages: added last.
 
 ## Not covered yet
