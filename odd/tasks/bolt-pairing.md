@@ -13,7 +13,7 @@ Delivery: ask-on-risk. Test runner: `cargo test --workspace`.
 ## Tasks
 - [x] T1 (S4, S5) protocol research (clean-room notes) and design proposal — delegated research (mapping trigger: external sources) — commit f787c33
 - [x] T2 (S1, S5) read-only receiver info needed for pairing — no code needed: flags register 0x00 already reads `00 01 00` (wireless on); slots come from existing 0xB5 reads
-- [x] T3 (S1, S2, S3) discovery + pairing in `hidpp` with unit tests from documented layouts; `boltline pair`; real test after confirmation — inline — commits 392c40d, 8d1b8d1, f092846, DOCS
+- [x] T3 (S1, S2, S3) discovery + pairing in `hidpp` with unit tests from documented layouts; `boltline pair`; real test after confirmation — inline — commits 392c40d, 8d1b8d1, f092846, 04919ce (docs)
 - [ ] T4 (S1, S2) unpair in `hidpp`; `boltline unpair`; real test after confirmation — inline
 
 ## Log
