@@ -30,6 +30,8 @@ pub const PAIRING_STATUS_SUB_ID: u8 = 0x54;
 
 /// Name bytes carried by one discovery name chunk.
 const NAME_CHUNK_LEN: usize = 13;
+/// Name bytes carried by each later chunk (no length byte).
+const NAME_NEXT_CHUNK_LEN: usize = 14;
 /// Authentication bit set when the passkey is typed on a keyboard.
 const AUTH_KEYBOARD: u8 = 0x01;
 
@@ -78,8 +80,8 @@ pub struct NameChunk {
     pub sequence: u8,
     /// Chunk number, from 1.
     pub chunk: u8,
-    /// Total name length in bytes.
-    pub total_len: usize,
+    /// Total name length in bytes; only the first chunk carries it.
+    pub total_len: Option<usize>,
     pub bytes: Vec<u8>,
 }
 
@@ -145,11 +147,18 @@ pub fn parse_discovered(msg: &Message) -> Option<Discovered> {
             authentication: p[14],
         }));
     }
+    // Chunk 1: frame byte 6 is the total length, name bytes follow.
+    // Later chunks: name bytes start at frame byte 6.
+    let (total_len, bytes) = if p[1] == 1 {
+        (Some(usize::from(p[2])), &p[3..3 + NAME_CHUNK_LEN])
+    } else {
+        (None, &p[2..2 + NAME_NEXT_CHUNK_LEN])
+    };
     Some(Discovered::Name(NameChunk {
         sequence,
         chunk: p[1],
-        total_len: usize::from(p[2]),
-        bytes: p[3..3 + NAME_CHUNK_LEN].to_vec(),
+        total_len,
+        bytes: bytes.to_vec(),
     }))
 }
 
@@ -289,10 +298,13 @@ impl DiscoveryCollector {
                     .iter()
                     .position(|(i, _, _)| i.sequence == chunk.sequence)?;
                 let (_, name, total) = &mut self.pending[pos];
-                if chunk.chunk == 1 {
-                    *total = Some(chunk.total_len);
+                if chunk.total_len.is_some() {
+                    *total = chunk.total_len;
                 }
-                let offset = usize::from(chunk.chunk - 1) * NAME_CHUNK_LEN;
+                let offset = match chunk.chunk {
+                    1 => 0,
+                    n => NAME_CHUNK_LEN + usize::from(n - 2) * NAME_NEXT_CHUNK_LEN,
+                };
                 let end = offset + chunk.bytes.len();
                 if name.len() < end {
                     name.resize(end, 0);
@@ -439,7 +451,11 @@ mod tests {
     }
 
     fn name_frame(sequence: u8, chunk: u8, total: u8, name: &[u8]) -> Message {
-        let mut b = vec![0x11, 0xFF, 0x4F, sequence, 0x00, chunk, total];
+        // Only the first chunk carries the total length.
+        let mut b = vec![0x11, 0xFF, 0x4F, sequence, 0x00, chunk];
+        if chunk == 1 {
+            b.push(total);
+        }
         b.extend_from_slice(name);
         frame(&b)
     }
@@ -488,7 +504,10 @@ mod tests {
         let Some(Discovered::Name(chunk)) = parse_discovered(&name_frame(7, 1, 4, b"MX M")) else {
             panic!("expected a name chunk");
         };
-        assert_eq!((chunk.sequence, chunk.chunk, chunk.total_len), (7, 1, 4));
+        assert_eq!(
+            (chunk.sequence, chunk.chunk, chunk.total_len),
+            (7, 1, Some(4))
+        );
         assert_eq!(&chunk.bytes[..4], b"MX M");
         assert_eq!(chunk.bytes.len(), 13);
         assert_eq!(parse_discovered(&frame(&[0x11, 0xFF, 0x41, 0x00])), None);
@@ -589,6 +608,37 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].name, "MX Master 3S For Mac");
         assert_eq!(found[0].info.address, ADDRESS);
+    }
+
+    #[test]
+    fn collects_real_mx_master_discovery() {
+        // Captured from an MX Master 3S on a Bolt receiver (docs/protocolo.md).
+        // Chunk 1 carries the length byte; chunk 2 starts with name bytes.
+        let reports: [&[u8]; 3] = [
+            &[
+                0x11, 0xFF, 0x4F, 0x00, 0x00, 0x00, 0x10, 0x02, 0x34, 0xB0, 0x95, 0x8D, 0x20, 0x02,
+                0xF9, 0xD7, 0x01, 0x03, 0x02, 0xDA,
+            ],
+            &[
+                0x11, 0xFF, 0x4F, 0x00, 0x00, 0x01, 0x0E, 0x4D, 0x58, 0x20, 0x4D, 0x61, 0x73, 0x74,
+                0x65, 0x72, 0x20, 0x33, 0x53, 0x20,
+            ],
+            &[
+                0x11, 0xFF, 0x4F, 0x00, 0x00, 0x02, 0x4D, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            ],
+        ];
+        let mut c = DiscoveryCollector::default();
+        let found: Vec<_> = reports
+            .iter()
+            .filter_map(|r| c.feed(parse_discovered(&Message::decode(r).unwrap()).unwrap()))
+            .collect();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "MX Master 3S M");
+        assert_eq!(found[0].info.kind, DeviceKind::Mouse);
+        assert_eq!(found[0].info.wpid, 0xB034);
+        assert_eq!(found[0].info.address, [0x95, 0x8D, 0x20, 0x02, 0xF9, 0xD7]);
+        assert!(!is_keyboard_auth(found[0].info.authentication));
     }
 
     mod session {

@@ -292,11 +292,11 @@ sees the mouse arrive (`0x1d4b` event) and tells the daemon on the origin
 host over the network to move the keyboard. Needs host discovery and
 authenticated messages.
 
-## Bolt pairing (from public sources, not yet verified on hardware)
+## Bolt pairing (from public sources; discovery verified on hardware)
 
 Protocol facts collected from the behaviour of Solaar (commit `e7304c4`) and
 logiops (commit `d3a6685`), both GPL, read for protocol facts only. Nothing
-here is verified on our devices yet; captures will replace these notes.
+here is verified on our devices unless a "real capture" section says so.
 Byte numbers count the whole frame from 0 (byte 0 = report ID, byte 2 =
 sub-ID, byte 3 = address/status, payload from byte 4).
 
@@ -317,7 +317,36 @@ sub-ID, byte 3 = address/status, payload from byte 4).
 | Cancel | short write register `0xC0`: `10 FF 80 C0 <timeout or 0> 02 00` |
 | Status | notification `0x53`: byte 3 `00` = running, other = ended; error `01` timeout / `02` failed in byte 4 or 5 (sources disagree) |
 | Device info | notification `0x4F` (long), byte 5 = `00`: bytes 3-4 sequence, byte 7 kind, bytes 8-9 wpid (LE), bytes 10-15 radio address, byte 18 authentication (bit `0x01` = passkey typed on a keyboard, clear = mouse clicks) |
-| Device name | notification `0x4F`, byte 5 = chunk number ≥ 1: byte 6 total length, bytes 7.. up to 13 name bytes per chunk; only chunks with the same sequence as the info part belong to it |
+| Device name | notification `0x4F`, byte 5 = chunk number ≥ 1. Chunk 1: byte 6 total length, bytes 7-19 = 13 name bytes. Later chunks: no length byte, name bytes from byte 6 (verified, same layout as the `0xB5`/`0x6N` name read). Only chunks with the same sequence as the info part belong to it |
+
+### Discovery, real capture (MX Master 3S, receiver A)
+
+Mouse on its free channel 3, held in pairing mode; `boltline pair
+--timeout 60` answered "no", so nothing was paired.
+
+```
+-> 10 FF 80 C0 3C 01 00                               start, 60 s
+<- 10 FF 53 00 00 00 00                               discovery running
+<- 10 FF 80 C0 00 00 00                               write ack
+<- 10 03 41 10 42 34 B0                               slot 3 (the mouse) link lost: it left channel 1
+<- 11 FF 4F 00 00 00 10 02 34 B0 95 8D 20 02 F9 D7 01 03 02 DA   info
+<- 11 FF 4F 00 00 01 0E 4D 58 20 4D 61 73 74 65 72 20 33 53 20   name chunk 1: len 14, "MX Master 3S "
+<- 11 FF 4F 00 00 02 4D 00 00 00 00 00 00 00 00 00 00 00 00 00   name chunk 2: "M"
+-> 10 FF 80 C0 00 02 00                               cancel
+<- 10 FF 53 01 00 00 00                               discovery ended, no error
+<- 10 FF 80 C0 00 00 00                               write ack
+```
+
+- The device showed up about 7 s after the start; the info and name came
+  together.
+- Info part: sequence `00 00`, kind `02` (mouse), wpid `B034`, address
+  `95 8D 20 02 F9 D7`, authentication byte `02` (bit `0x01` clear: mouse
+  clicks). Bytes 6 (`10`), 16-17 (`01 03`) and 19 (`DA`) are unknown.
+- The name is the 14-byte form the receiver also stores for the paired
+  mouse ("MX Master 3S M"), not the full device name ("MX Master 3S For
+  Mac").
+- Status `0x53` byte 3 is `00` while running and `01` once stopped by the
+  cancel, with bytes 4-5 `00` (no error).
 
 ### Pairing
 
