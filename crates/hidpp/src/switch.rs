@@ -176,10 +176,19 @@ pub fn plan_to_peer<'a>(
     }
     let mut moves = Vec::new();
     for c in candidates {
-        let reported = peer_channels
-            .iter()
-            .find(|(device, _)| device == c.name)
-            .map(|(_, channel)| *channel);
+        // Routes are keyed by device name: only use one when the name is
+        // unique on both sides.
+        let reported = match (
+            candidates.iter().filter(|o| o.name == c.name).count(),
+            peer_channels
+                .iter()
+                .filter(|(device, _)| device == c.name)
+                .collect::<Vec<_>>()
+                .as_slice(),
+        ) {
+            (1, [(_, channel)]) => Some(*channel),
+            _ => None,
+        };
         let channel = match reported {
             Some(channel) => channel,
             None => peer_channel(c, peer_receivers)?,
@@ -365,6 +374,35 @@ mod tests {
         );
         // Another device's report does not apply.
         assert!(plan_to_peer(&c, &[RX_A], &[("MX Master 3S".into(), 1)]).is_err());
+    }
+
+    #[test]
+    fn reported_channels_are_ignored_for_names_that_are_not_unique() {
+        let two = [
+            channels_to("k", 1, &[Some(RX_A), Some(RX_B), None]),
+            channels_to("k", 1, &[None, Some(RX_B), Some(RX_A)]),
+        ];
+        // Each keyboard goes to its own receiver-A channel, not the reported one.
+        assert_eq!(
+            plan_to_peer(&two, &[RX_A], &[("k".into(), 1)]).unwrap(),
+            vec![
+                Move {
+                    name: "k",
+                    from: 1,
+                    to: 0
+                },
+                Move {
+                    name: "k",
+                    from: 1,
+                    to: 2
+                },
+            ]
+        );
+        let one = [channels_to("k", 1, &[Some(RX_A), Some(RX_B), Some(RX_A)])];
+        assert!(matches!(
+            plan_to_peer(&one, &[RX_A], &[("k".into(), 1), ("k".into(), 3)]),
+            Err(SwitchError::AmbiguousPeerChannel { .. })
+        ));
     }
 
     #[test]

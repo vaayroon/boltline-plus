@@ -97,8 +97,13 @@ impl Config {
     pub fn save(&self, dir: &Path) -> Result<(), Error> {
         std::fs::create_dir_all(dir)?;
         let text = toml::to_string(self).map_err(|e| Error::Config(e.to_string()))?;
-        let target =
-            std::fs::canonicalize(dir.join("flow.toml")).unwrap_or_else(|_| dir.join("flow.toml"));
+        let link = dir.join("flow.toml");
+        let target = match std::fs::read_link(&link) {
+            // Also a dangling link: write where it points.
+            Ok(to) if to.is_absolute() => to,
+            Ok(to) => dir.join(to),
+            Err(_) => link,
+        };
         let mode = std::fs::metadata(&target).ok().map(|m| m.permissions());
         let tmp = temp_path(&target);
         let result = write_new(&tmp, &text, false)
@@ -167,16 +172,24 @@ fn read_identity(path: &Path) -> Result<Keypair, Error> {
 /// fails with `AlreadyExists`. The file appears complete or not at all: it
 /// is written under a temporary name, then linked into place.
 ///
-/// On file systems without hard links, the file is created in place.
+/// On file systems without hard links, the file is created in place
+/// instead (then a crash while writing can leave it incomplete).
 fn write_private(path: &Path, text: &str) -> Result<(), Error> {
     let tmp = temp_path(path);
     let result = write_new(&tmp, text, true).and_then(|()| match std::fs::hard_link(&tmp, path) {
         Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e.into()),
-        Err(e) => {
+        // File systems without hard links (FAT, some FUSE and network
+        // mounts) answer "not permitted" or "unsupported".
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Unsupported
+            ) =>
+        {
             tracing::debug!(error = %e, "no hard link, writing the key file in place");
             write_new(path, text, true)
         }
+        Err(e) => Err(e.into()),
     });
     let _ = std::fs::remove_file(&tmp);
     result
@@ -281,6 +294,16 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o640);
+        // A dangling link is followed too: its target gets created.
+        std::fs::remove_file(real.join("flow.toml")).unwrap();
+        cfg.save(&dir).unwrap();
+        assert!(
+            std::fs::symlink_metadata(dir.join("flow.toml"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(Config::load(&real).unwrap().port, 60001);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&real);
     }
