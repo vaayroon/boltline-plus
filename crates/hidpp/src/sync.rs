@@ -314,21 +314,52 @@ mod tests {
             .push_back(long(&[0x11, MOUSE, 0x00, 0x0a, MOUSE_CH]));
     }
 
+    const RECEIVER_A: [u8; 6] = [0x1b, 0xea, 0x03, 0x88, 0x54, 0xe8];
+    const RECEIVER_B: [u8; 6] = [0xb9, 0x4e, 0xe2, 0x97, 0x0c, 0xc3];
+
     /// Keyboard Easy-Switch event (real capture), then the mouse replies to
     /// getHostInfo (3 hosts, on host 0) and Hosts Info with `paired`.
     fn keyboard_leaves_for_host_1(mock: &mut MockTransport, paired: [bool; 3]) {
+        keyboard_leaves_for(mock, 1, paired, [RECEIVER_A, RECEIVER_B, RECEIVER_A]);
+    }
+
+    /// Like [`keyboard_leaves_for_host_1`], for any target host, with the
+    /// receiver each paired mouse channel names in its host descriptor.
+    fn keyboard_leaves_for(
+        mock: &mut MockTransport,
+        target: u8,
+        paired: [bool; 3],
+        receivers: [[u8; 6]; 3],
+    ) {
         mock.reads
-            .push_back(long(&[0x11, KEYBOARD, 0x0a, 0x00, 0x00, 0x01]));
+            .push_back(long(&[0x11, KEYBOARD, 0x0a, 0x00, 0x00, target]));
         mock.reads
             .push_back(long(&[0x11, MOUSE, MOUSE_CH, 0x0a, 0x03, 0x00]));
         mock.reads
             .push_back(long(&[0x11, MOUSE, MOUSE_CH, 0x0a, 0x03, 0x00]));
         mock.reads
             .push_back(long(&[0x11, MOUSE, 0x00, 0x0a, MOUSE_HI]));
+        push_hosts(mock, MOUSE, MOUSE_HI, paired, receivers);
+    }
+
+    /// Hosts Info replies of one device: getHostInfo per host and, for
+    /// paired hosts, getHostDescriptor naming `receivers[host]`.
+    fn push_hosts(
+        mock: &mut MockTransport,
+        index: u8,
+        feature: u8,
+        paired: [bool; 3],
+        receivers: [[u8; 6]; 3],
+    ) {
         for (host, p) in paired.iter().enumerate() {
             mock.reads.push_back(long(&[
-                0x11, MOUSE, MOUSE_HI, 0x1a, host as u8, *p as u8, 0x05,
+                0x11, index, feature, 0x1a, host as u8, *p as u8, 0x05,
             ]));
+            if *p {
+                let mut descriptor = vec![0x11, index, feature, 0x2a, host as u8, 0xa0, 0x01];
+                descriptor.extend_from_slice(&receivers[host]);
+                mock.reads.push_back(long(&descriptor));
+            }
         }
     }
 
@@ -344,6 +375,41 @@ mod tests {
 
     fn written(f: &Follower<MockTransport>) -> &[Vec<u8>] {
         &f.channel.transport().written
+    }
+
+    #[test]
+    fn refuses_to_follow_to_channel_of_the_same_receiver() {
+        // Mouse channel 3 still names receiver A after an unpair.
+        let mut mock = MockTransport::default();
+        startup(&mut mock);
+        keyboard_leaves_for(
+            &mut mock,
+            2,
+            [true, true, true],
+            [RECEIVER_A, RECEIVER_B, RECEIVER_A],
+        );
+        let mut f = follower(mock, true, false);
+
+        let events = f.poll(Duration::from_millis(20)).unwrap();
+
+        assert_eq!(
+            events,
+            vec![
+                Event::HostChange {
+                    device: "MX Keys S".into(),
+                    target: 2
+                },
+                Event::Refused(SwitchError::SameReceiver {
+                    device: "MX Master 3S".into(),
+                    channel: 3
+                }),
+            ]
+        );
+        assert!(
+            !written(&f)
+                .iter()
+                .any(|w| w[..4] == set_current_host(MOUSE, MOUSE_CH, 2)[..4])
+        );
     }
 
     #[test]
@@ -449,17 +515,13 @@ mod tests {
             .push_back(long(&[0x11, KEYBOARD, 0x0a, 0x0a, 0x03, 0x00]));
         mock.reads
             .push_back(long(&[0x11, KEYBOARD, 0x00, 0x0a, 0x0b]));
-        for host in 0..3u8 {
-            mock.reads.push_back(long(&[
-                0x11,
-                KEYBOARD,
-                0x0b,
-                0x1a,
-                host,
-                (host < 2) as u8,
-                0x05,
-            ]));
-        }
+        push_hosts(
+            &mut mock,
+            KEYBOARD,
+            0x0b,
+            [true, true, false],
+            [RECEIVER_A, RECEIVER_B, RECEIVER_A],
+        );
         let mut f = follower(mock, false, false);
 
         let first = f.poll(Duration::from_millis(20)).unwrap();
@@ -527,17 +589,13 @@ mod tests {
             .push_back(long(&[0x11, KEYBOARD, 0x0a, 0x0a, 0x03, 0x00]));
         mock.reads
             .push_back(long(&[0x11, KEYBOARD, 0x00, 0x0a, 0x0b]));
-        for host in 0..3u8 {
-            mock.reads.push_back(long(&[
-                0x11,
-                KEYBOARD,
-                0x0b,
-                0x1a,
-                host,
-                (host < 2) as u8,
-                0x05,
-            ]));
-        }
+        push_hosts(
+            &mut mock,
+            KEYBOARD,
+            0x0b,
+            [true, true, false],
+            [RECEIVER_A, RECEIVER_B, RECEIVER_A],
+        );
         let mut f = follower(mock, false, false);
 
         assert!(f.poll(Duration::from_millis(20)).unwrap().is_empty());

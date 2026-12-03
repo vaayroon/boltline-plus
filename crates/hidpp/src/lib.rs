@@ -13,6 +13,7 @@ pub mod error;
 pub mod feature;
 pub mod message;
 pub mod notification;
+pub mod pairing;
 pub mod receiver;
 pub mod switch;
 pub mod sync;

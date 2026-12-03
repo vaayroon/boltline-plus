@@ -291,3 +291,196 @@ Possible solution, not implemented: the daemon on the destination host
 sees the mouse arrive (`0x1d4b` event) and tells the daemon on the origin
 host over the network to move the keyboard. Needs host discovery and
 authenticated messages.
+
+## Bolt pairing (from public sources; discovery, pairing and unpairing verified on hardware)
+
+Protocol facts collected from the behaviour of Solaar (commit `e7304c4`) and
+logiops (commit `d3a6685`), both GPL, read for protocol facts only. Nothing
+here is verified on our devices unless a "real capture" section says so.
+Byte numbers count the whole frame from 0 (byte 0 = report ID, byte 2 =
+sub-ID, byte 3 = address/status, payload from byte 4).
+
+### Requirements
+
+- Receiver notification flags (register `0x00`, 3 bytes) must include
+  wireless notifications (`0x000100`). Our receiver already reports
+  `00 01 00`.
+- The device must be in pairing mode: hold its Easy-Switch key until the
+  LED blinks fast. Pairing is believed (inferred) to replace whatever host
+  is stored on the device's **currently selected** channel.
+
+### Discovery
+
+| Step | Message |
+|---|---|
+| Start | short write register `0xC0`: `10 FF 80 C0 <timeout s> 01 00` |
+| Cancel | short write register `0xC0`: `10 FF 80 C0 <timeout or 0> 02 00` |
+| Status | notification `0x53`: byte 3 `00` = running, other = ended; error `01` timeout / `02` failed in byte 4 or 5 (sources disagree) |
+| Device info | notification `0x4F` (long), byte 5 = `00`: bytes 3-4 sequence, byte 7 kind, bytes 8-9 wpid (LE), bytes 10-15 radio address, byte 18 authentication (bit `0x01` = passkey typed on a keyboard, clear = mouse clicks) |
+| Device name | notification `0x4F`, byte 5 = chunk number ≥ 1. Chunk 1: byte 6 total length, bytes 7-19 = 13 name bytes. Later chunks: no length byte, name bytes from byte 6 (verified, same layout as the `0xB5`/`0x6N` name read). Only chunks with the same sequence as the info part belong to it |
+
+### Discovery, real capture (MX Master 3S, receiver A)
+
+Mouse on its free channel 3, held in pairing mode; `boltline pair
+--timeout 60` answered "no", so nothing was paired.
+
+```
+-> 10 FF 80 C0 3C 01 00                               start, 60 s
+<- 10 FF 53 00 00 00 00                               discovery running
+<- 10 FF 80 C0 00 00 00                               write ack
+<- 10 03 41 10 42 34 B0                               slot 3 (the mouse) link lost: it left channel 1
+<- 11 FF 4F 00 00 00 10 02 34 B0 95 8D 20 02 F9 D7 01 03 02 DA   info
+<- 11 FF 4F 00 00 01 0E 4D 58 20 4D 61 73 74 65 72 20 33 53 20   name chunk 1: len 14, "MX Master 3S "
+<- 11 FF 4F 00 00 02 4D 00 00 00 00 00 00 00 00 00 00 00 00 00   name chunk 2: "M"
+-> 10 FF 80 C0 00 02 00                               cancel
+<- 10 FF 53 01 00 00 00                               discovery ended, no error
+<- 10 FF 80 C0 00 00 00                               write ack
+```
+
+- The device showed up about 7 s after the start; the info and name came
+  together.
+- Info part: sequence `00 00`, kind `02` (mouse), wpid `B034`, address
+  `95 8D 20 02 F9 D7`, authentication byte `02` (bit `0x01` clear: mouse
+  clicks). Bytes 6 (`10`), 16-17 (`01 03`) and 19 (`DA`) are unknown.
+- The name is the 14-byte form the receiver also stores for the paired
+  mouse ("MX Master 3S M"), not the full device name ("MX Master 3S For
+  Mac").
+- Status `0x53` byte 3 is `00` while running and `01` once stopped by the
+  cancel, with bytes 4-5 `00` (no error).
+- In a second run, the receiver kept announcing the device while waiting
+  (22 times in about 40 s), each time with the next sequence number
+  (`00`, `01`, ...) and its info and name again. Byte 19 of the info part
+  changes between announcements (`D8`..`DE`), probably signal strength.
+
+### Pairing
+
+| Step | Message |
+|---|---|
+| Pair | long write register `0xC1`: byte 4 `01`, byte 5 slot (`00`, believed to mean "receiver picks"), bytes 6-11 radio address from `0x4F`, byte 12 authentication byte from `0x4F`, byte 13 passkey entropy (20 for keyboards, 10 for mice; one source has them swapped) |
+| Cancel | long write register `0xC1` with byte 4 `02` |
+| Passkey | notification `0x4D`: bytes 4-9 = six ASCII digits |
+| Key press progress | notification `0x4E`: byte 3 `00` started, `01` one key or click, `04` finished (verified, see below) |
+| Status | notification `0x54`: byte 3 `00` = in progress, `02` = paired (byte 11 = new slot), other = ended; error byte as in `0x53` |
+| Then | connection notification `0x41` for the new slot |
+
+### Mouse pairing, real capture (MX Master 3S, receiver A)
+
+Mouse on channel 3 in pairing mode; the receiver already had it in slot 3
+(paired on channel 1). `boltline pair`, answered "yes", passkey entered
+with mouse clicks. Discovery was still running when the pair write went
+out.
+
+```
+-> 11 FF 82 C1 01 00 95 8D 20 02 F9 D7 02 0A 00..     pair: slot 00, address, auth 02, entropy 10
+<- 10 FF 82 C1 00 00 00                               write ack
+<- 10 FF 53 02 00 00 00                               discovery ended (status 02, no error)
+<- 11 FF 54 00 00 95 8D 20 02 F9 D7 00 ..             pairing in progress
+<- 11 FF 4D 06 30 30 30 35 38 39 95 8D 20 02 F9 D7 .. passkey "000589"
+<- 11 FF 4E 00 95 8D 20 02 F9 D7 ..                   passkey entry started
+<- 11 FF 4E 01 95 8D 20 02 F9 D7 ..   (x10)           one per click
+<- 11 FF 4E 04 95 8D 20 02 F9 D7 ..                   both buttons: entry done
+<- 11 FF 54 02 00 95 8D 20 02 F9 D7 02 ..             paired, slot 2
+```
+
+- Slot `00` in the pair write let the receiver pick a slot: it chose the
+  free slot 2. Entropy 10 worked for a mouse.
+- `0x53` status `02` ended discovery when pairing started.
+- `0x54`: byte 3 status, byte 4 error (`00`), bytes 5-10 address, byte 11
+  slot.
+- `0x4D`: byte 3 `06` (number of digits), bytes 4-9 digits, bytes 10-15
+  address.
+- `0x4E`: byte 3 `00` = entry started, `01` = one key or click, `04` =
+  entry finished; bytes 4-9 address.
+- Pairing again a device the receiver already has **adds a new slot**:
+  afterwards the receiver listed the mouse twice, slot 2 (channel 3,
+  online) and slot 3 (its channel 1 pairing, offline while the mouse is
+  on channel 3).
+
+### Keyboard pairing, real capture (MX Keys S, receiver A)
+
+Keyboard on its free channel 3 in pairing mode; the receiver already had
+it in slot 1 (channel 1). `echo yes | boltline pair`, started before the
+keyboard left channel 1, since it cannot type while pairing.
+
+```
+<- 10 01 41 10 41 78 B3                               slot 1 (the keyboard) link lost
+<- 11 FF 4F 00 00 00 10 01 78 B3 BF F3 C4 88 7C DC 01 01 01 CA   info: kind 01, wpid B378, auth 01
+-> 11 FF 82 C1 01 00 BF F3 C4 88 7C DC 01 14 00..     pair: auth 01, entropy 20
+<- 10 FF 82 C1 00 00 00                               write ack
+<- 10 FF 53 02 00 00 00                               discovery ended
+<- 11 FF 54 00 00 BF F3 C4 88 7C DC 00 ..             pairing in progress
+<- 11 FF 4D 06 32 37 31 38 32 31 BF F3 C4 88 7C DC .. passkey "271821"
+<- 11 FF 4E 00 ..                                     entry started
+<- 11 FF 4E 01 ..   (x6)                              one per digit
+<- 11 FF 4E 04 ..                                     Enter: entry done
+<- 11 FF 54 02 00 BF F3 C4 88 7C DC 02 ..             paired, slot 2
+```
+
+- Authentication byte `01` (bit `0x01` set: typed passkey) and entropy 20
+  worked for a keyboard. Byte 17 of the info part is `01` here and `03`
+  for the mouse.
+- As with the mouse, the receiver added slot 2 and kept slot 1.
+
+Entering the passkey:
+
+- Keyboard: type the six digits on the device being paired, then Enter.
+- Mouse: the six digits as a decimal number, written as a 10-bit binary
+  number, most significant bit first; `1` = right click, `0` = left click;
+  then press both buttons together.
+
+### Unpairing
+
+Long write register `0xC1` with byte 4 `03` and byte 5 = slot. Only that
+slot is removed.
+
+Real capture (receiver A, removing the duplicate mouse entry in slot 2;
+the mouse stayed connected through slot 3):
+
+```
+-> 11 FF 82 C1 03 02 00..        unpair slot 2
+<- 10 02 40 02 00 00 00          slot 2: device disconnection, byte 3 02 (unpaired)
+<- 10 FF 82 C1 00 00 00          write ack
+```
+
+The notification `0x40` comes from the removed slot, before the write ack.
+Afterwards `boltline list` showed only slots 1 and 3. Unpairing the
+keyboard's duplicate slot 2 gave the same frames.
+
+**Unpairing does not clear the device side.** After pairing on channel 3
+and unpairing that slot, both devices still report channel 3 as having a
+paired host (Hosts Info `0x1815`), although no receiver answers there:
+`boltline switch 3 --dry-run` now accepts channel 3 for the keyboard and
+the mouse, while before the test it refused it for the keyboard. Our
+"paired host" check therefore cannot tell a stale channel from a live one.
+
+Hosts Info descriptors after the test (function 2, page 0), the same on
+keyboard and mouse:
+
+| host | descriptor page 0 |
+|---|---|
+| 0 (channel 1, receiver A) | `00 a0 01 1b ea 03 88 54 e8` |
+| 1 (channel 2, receiver B) | `01 a0 01 b9 4e e2 97 0c c3` |
+| 2 (channel 3, stale) | `02 a0 01 1b ea 03 88 54 e8` |
+
+The stale channel carries the same 6 bytes as channel 1: they identify the
+receiver the channel was paired with. They are not the receiver serial
+(register `0xFB` on receiver A reads the ASCII string `C69C50331E5AD4CA`).
+
+Public sources (Solaar `e7304c4`, logiops `d3a6685`, Linux
+`hid-logitech-hidpp.c`) document Hosts Info functions 0 (flags, host
+count), 1 (`getHostInfo`), 3 (`getHostFriendlyName`) and 4
+(`setHostFriendlyName`), but no function that deletes a host on the
+device, and none of them clears the device side after unpairing. A delete
+function may exist at a higher index; it is unconfirmed and must not be
+called without a capture (for example from Options+ on Windows).
+
+Safety rule built on this (`hidpp::switch::plan`, used by `boltline
+switch` and `boltline daemon`): a target channel whose descriptor names the
+same receiver as the device's current channel is refused, since it cannot
+lead to another computer. If either descriptor is missing or of another
+type, the rule does not apply and only the "paired" check remains.
+
+### Open questions
+
+Error values in `0x53`/`0x54` (only `00` seen), the full set of `0x54`
+status values, and timeout units.

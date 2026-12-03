@@ -6,9 +6,15 @@ Linux, written in Rust. Windows support is planned.
 - `boltline list`: receivers, devices, battery and current Easy-Switch channel.
 - `boltline features <device>`: HID++ 2.0 features of a device.
 - `boltline switch <channel>`: move keyboard and mouse to another channel
-  (refused if the channel has no paired host).
+  (refused if the channel has no paired host, or if it is paired with the
+  receiver they are using now).
 - `boltline daemon`: when one device changes channel with its Easy-Switch
   key, the others follow.
+- `boltline pair`: pair a device in pairing mode with the Bolt receiver
+  (select the Easy-Switch channel and hold its key until the light blinks
+  fast; asks before pairing and shows the passkey to type or click).
+- `boltline unpair <device>`: remove a device from its Bolt receiver (asks
+  first).
 
 ## Install (Debian, Ubuntu)
 
@@ -42,6 +48,14 @@ Protocol notes: `docs/protocolo.md`.
 - `boltline daemon` follows the keyboard's Easy-Switch keys. The MX Master 3S
   Easy-Switch button sends no notification, so pressing it moves only the
   mouse. Use the keyboard keys to move both. Details in `docs/protocolo.md`.
+- Pairing a device the receiver already knows adds a second entry instead
+  of replacing the first; `boltline unpair` removes the one you no longer
+  use.
+- After `boltline unpair`, the device still believes the channel it was
+  paired on has a host. `boltline switch` and `boltline daemon` refuse a
+  channel paired with the receiver the device is using now, which covers
+  this case on the same computer; they cannot tell whether another
+  computer's receiver is still there or switched on.
 
 ## License
 
