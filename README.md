@@ -35,6 +35,12 @@ cargo build --release
 See `udev/README.md` and `systemd/README.md` for manual installation.
 Protocol notes: `docs/protocolo.md`.
 
+## Known limitations
+
+- `boltline daemon` follows the keyboard's Easy-Switch keys. The MX Master 3S
+  Easy-Switch button sends no notification, so pressing it moves only the
+  mouse. Use the keyboard keys to move both. Details in `docs/protocolo.md`.
+
 ## License
 
 Apache-2.0, see `LICENSE` and `NOTICE`.
