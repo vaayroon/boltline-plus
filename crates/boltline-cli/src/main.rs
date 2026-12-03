@@ -372,8 +372,21 @@ struct SwitchTarget {
 
 /// Connected devices that support Easy-Switch, with their channels.
 fn switch_targets(backend: &HidBackend) -> anyhow::Result<Vec<SwitchTarget>> {
+    Ok(switch_targets_checked(backend)?.0)
+}
+
+/// Like [`switch_targets`], plus the names of connected devices whose
+/// details could not be read at all (they may support Easy-Switch).
+fn switch_targets_checked(
+    backend: &HidBackend,
+) -> anyhow::Result<(Vec<SwitchTarget>, Vec<String>)> {
     let mut out = Vec::new();
+    let mut unreadable = Vec::new();
     for entry in devices(&discover(backend)) {
+        if matches!(entry.presence, Presence::Online(_)) && entry.details.is_none() {
+            unreadable.push(entry.name.clone());
+            continue;
+        }
         let Some(host) = entry.details.as_ref().and_then(|d| d.host) else {
             continue;
         };
@@ -386,7 +399,7 @@ fn switch_targets(backend: &HidBackend) -> anyhow::Result<Vec<SwitchTarget>> {
             .ok();
         out.push(SwitchTarget { entry, host, slots });
     }
-    Ok(out)
+    Ok((out, unreadable))
 }
 
 fn candidates(targets: &[SwitchTarget]) -> Vec<SwitchCandidate<'_>> {
@@ -400,7 +413,9 @@ fn candidates(targets: &[SwitchTarget]) -> Vec<SwitchCandidate<'_>> {
         .collect()
 }
 
-/// Sends Change Host for each validated move.
+/// Sends Change Host for each validated move, stopping at the first
+/// failure (devices already switched stay switched: they no longer answer
+/// here, so they cannot be brought back from this computer).
 fn apply_moves(
     backend: &HidBackend,
     targets: &[SwitchTarget],

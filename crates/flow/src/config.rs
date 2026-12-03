@@ -91,12 +91,22 @@ impl Config {
 
     /// Writes `flow.toml` in `dir`, through a temporary file and a rename so
     /// that a crash never leaves a truncated file.
+    ///
+    /// A symbolic link (for example from a dotfiles manager) is followed, so
+    /// the file it points to is replaced, and the file keeps its mode.
     pub fn save(&self, dir: &Path) -> Result<(), Error> {
         std::fs::create_dir_all(dir)?;
         let text = toml::to_string(self).map_err(|e| Error::Config(e.to_string()))?;
-        let tmp = temp_path(&dir.join("flow.toml"));
+        let target =
+            std::fs::canonicalize(dir.join("flow.toml")).unwrap_or_else(|_| dir.join("flow.toml"));
+        let mode = std::fs::metadata(&target).ok().map(|m| m.permissions());
+        let tmp = temp_path(&target);
         let result = write_new(&tmp, &text, false)
-            .and_then(|()| std::fs::rename(&tmp, dir.join("flow.toml")).map_err(Error::from));
+            .and_then(|()| match mode {
+                Some(p) => std::fs::set_permissions(&tmp, p).map_err(Error::from),
+                None => Ok(()),
+            })
+            .and_then(|()| std::fs::rename(&tmp, &target).map_err(Error::from));
         let _ = std::fs::remove_file(&tmp);
         result
     }
@@ -156,10 +166,18 @@ fn read_identity(path: &Path) -> Result<Keypair, Error> {
 /// Creates `path` readable only by its owner (on Unix) with `text`, or
 /// fails with `AlreadyExists`. The file appears complete or not at all: it
 /// is written under a temporary name, then linked into place.
+///
+/// On file systems without hard links, the file is created in place.
 fn write_private(path: &Path, text: &str) -> Result<(), Error> {
     let tmp = temp_path(path);
-    let result = write_new(&tmp, text, true)
-        .and_then(|()| std::fs::hard_link(&tmp, path).map_err(Error::from));
+    let result = write_new(&tmp, text, true).and_then(|()| match std::fs::hard_link(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e.into()),
+        Err(e) => {
+            tracing::debug!(error = %e, "no hard link, writing the key file in place");
+            write_new(path, text, true)
+        }
+    });
     let _ = std::fs::remove_file(&tmp);
     result
 }
@@ -229,6 +247,42 @@ mod tests {
         std::fs::write(dir.join("flow.toml"), "port = 0").unwrap();
         assert!(matches!(Config::load(&dir), Err(Error::Config(_))));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_follows_a_symlink_and_keeps_the_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("symlink");
+        let real = scratch("symlink-target");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("flow.toml"), "port = 60000\n").unwrap();
+        std::fs::set_permissions(
+            real.join("flow.toml"),
+            std::fs::Permissions::from_mode(0o640),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(real.join("flow.toml"), dir.join("flow.toml")).unwrap();
+
+        let mut cfg = Config::load(&dir).unwrap();
+        cfg.port = 60001;
+        cfg.save(&dir).unwrap();
+
+        assert!(
+            std::fs::symlink_metadata(dir.join("flow.toml"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(Config::load(&real).unwrap().port, 60001);
+        let mode = std::fs::metadata(real.join("flow.toml"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o640);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&real);
     }
 
     #[test]

@@ -56,7 +56,21 @@ current receiver), all devices or none.
    `Entered { id }`. Without that answer within 1 s, nothing is switched.
    A daemon in `--dry-run` only prints where the pointer would go and does
    not answer, so the other computer never switches towards it.
-4. Change Host on each device.
+4. Change Host on each device. A connected device whose details cannot be
+   read at that moment stops the hand-over before step 3. If a device fails
+   during step 4, the ones already switched stay on the peer (they no longer
+   answer here); the daemon says so, and their Easy-Switch key brings them
+   back.
+
+### Known limits
+
+- A host on the network without the key can keep the 8 handshake slots
+  busy and prevent the link from coming back; Flow then refuses to switch
+  (it never switches towards an absent peer).
+- `boltline daemon` also runs Easy-Switch sync. After a Flow switch, if a
+  device reports the host change, the sync could move the other devices to
+  that device's channel number; with the same channel for the peer on all
+  devices (the usual setup) this is the same move.
 
 No input events travel over the network: the devices themselves move.
 

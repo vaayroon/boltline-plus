@@ -15,7 +15,7 @@ use flow::session::{Event, ReceiverId, Session, SessionConfig};
 use hidpp::switch::{current_receiver, plan_to_peer};
 use hidpp::transport::hidapi::HidBackend;
 
-use crate::{Notice, apply_moves, candidates, switch_targets};
+use crate::{Notice, apply_moves, candidates, switch_targets, switch_targets_checked};
 
 /// How often the pointer position is read.
 const POLL: Duration = Duration::from_millis(15);
@@ -39,16 +39,30 @@ fn edge_of(side: Side) -> Edge {
     }
 }
 
+/// Wait before trying to start Flow again after a problem.
+const START_RETRY: Duration = Duration::from_secs(10);
+
 /// Starts Flow in a background thread when a computer is paired. Problems
-/// are printed; they never stop the Easy-Switch part of the daemon.
+/// (port in use, address not resolving) are printed once and retried; they
+/// never stop the Easy-Switch part of the daemon.
 pub fn start(dry_run: bool) {
-    match prepare() {
-        Ok(Some((session, events, side, own))) => {
-            std::thread::spawn(move || run(&session, &events, side, own, dry_run));
+    std::thread::spawn(move || {
+        let mut problem = Notice::default();
+        loop {
+            match prepare() {
+                Ok(Some((session, events, side, own))) => {
+                    return run(&session, &events, side, own, dry_run);
+                }
+                Ok(None) => return,
+                Err(e) => {
+                    if let Some(m) = problem.update(format!("{e:#}")) {
+                        println!("Flow: not started: {m}. Retrying.");
+                    }
+                }
+            }
+            std::thread::sleep(START_RETRY);
         }
-        Ok(None) => {}
-        Err(e) => println!("Flow: not started: {e:#}"),
-    }
+    });
 }
 
 type Prepared = (Session, Receiver<Event>, Edge, Vec<ReceiverId>);
@@ -216,7 +230,9 @@ fn drain(
                 position,
                 received,
             } => {
-                if received.elapsed() >= flow::session::ENTER_TIMEOUT {
+                // Half the sender's wait: the sender started counting before
+                // sending, so an entry this old may already be given up.
+                if received.elapsed() >= flow::session::ENTER_TIMEOUT / 2 {
                     println!("Flow: ignoring a late entry (the other computer gave up).");
                     continue;
                 }
@@ -294,7 +310,12 @@ fn cross(session: &Session, st: &State, position: u16) -> anyhow::Result<()> {
         anyhow::bail!("the other computer is not connected");
     }
     let backend = HidBackend::new()?;
-    let targets = switch_targets(&backend)?;
+    let (targets, unreadable) = switch_targets_checked(&backend)?;
+    if !unreadable.is_empty() {
+        // All devices or none: a device that cannot be read now could be
+        // left behind.
+        anyhow::bail!("cannot read {} right now", unreadable.join(", "));
+    }
     let candidates = candidates(&targets);
     let moves = plan_to_peer(&candidates, &session.peer_receivers())?;
     if moves.is_empty() {
@@ -314,7 +335,10 @@ fn cross(session: &Session, st: &State, position: u16) -> anyhow::Result<()> {
     session
         .enter(position)
         .context("the other computer did not take the pointer")?;
-    apply_moves(&backend, &targets, &moves)
+    apply_moves(&backend, &targets, &moves).context(
+        "a device could not switch; the devices switched before it are already on the \
+         other computer: use their Easy-Switch key to bring them back",
+    )
 }
 
 #[cfg(test)]
@@ -404,6 +428,58 @@ mod tests {
     /// A late entry (its sender already gave up) is not acted on.
     #[test]
     fn stale_entry_is_ignored() {
-        assert_eq!(entry(false, flow::session::ENTER_TIMEOUT), vec![]);
+        assert_eq!(entry(false, flow::session::ENTER_TIMEOUT / 2), vec![]);
+    }
+
+    /// A dry-run daemon does not answer the entry, so the other computer
+    /// never switches towards it (review note R3-001).
+    #[test]
+    fn dry_run_does_not_answer_the_entry() {
+        let (ka, kb) = (
+            flow::link::generate_keypair().unwrap(),
+            flow::link::generate_keypair().unwrap(),
+        );
+        let la = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let lb = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (aa, ab) = (la.local_addr().unwrap(), lb.local_addr().unwrap());
+        let cfg = |peer, keys, peer_key| SessionConfig {
+            listen_port: 1,
+            peer_address: peer,
+            peer_key,
+            keys,
+            handshake_deadline: Duration::from_millis(500),
+        };
+        let (a, arx) = Session::start(la, cfg(ab, ka.clone(), kb.public.clone()), vec![]).unwrap();
+        let (b, brx) = Session::start(lb, cfg(aa, kb, ka.public), vec![]).unwrap();
+        for rx in [&arx, &brx] {
+            loop {
+                if let Event::Connected { .. } = rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                    break;
+                }
+            }
+        }
+        let a2 = a.clone();
+        let sender = std::thread::spawn(move || a2.enter(5000));
+        let mut fake = Fake { warps: vec![] };
+        let mut state = Some(State {
+            edge: Edge::Left,
+            dry_run: true,
+            screens: fake.screens().unwrap(),
+            screens_at: Instant::now(),
+            armed: true,
+            own_receivers: vec![],
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            drain(&b, &brx, Some(&mut fake), &mut state);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            sender.join().unwrap().is_err(),
+            "the dry run answered the entry"
+        );
+        assert!(fake.warps.is_empty());
+        a.stop();
+        b.stop();
     }
 }
