@@ -6,6 +6,8 @@ use hidpp::Channel;
 use hidpp::device::{Battery, ChargingStatus, Device, HostInfo, Presence};
 use hidpp::discovery::{DeviceDetails, DeviceEntry, Node, devices, discover};
 use hidpp::feature;
+use hidpp::pairing::{self, DiscoveredDevice, Session};
+use hidpp::receiver::ReceiverKind;
 use hidpp::switch::{SwitchCandidate, plan};
 use hidpp::sync::{Event, Follower, TrackedDevice, watch};
 use hidpp::transport::hidapi::{HidBackend, HidapiTransport};
@@ -60,6 +62,17 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Pair a device in pairing mode with the Bolt receiver.
+    ///
+    /// Put the device in pairing mode first: select the Easy-Switch channel
+    /// to use and hold its key until the light blinks fast. The pairing is
+    /// stored on that channel and replaces the host it had. Asks for
+    /// confirmation before pairing.
+    Pair {
+        /// Seconds to look for a device in pairing mode.
+        #[arg(long, default_value_t = 30)]
+        timeout: u8,
+    },
 }
 
 fn init_tracing(verbose: u8) {
@@ -88,6 +101,7 @@ fn main() -> anyhow::Result<()> {
             yes,
         } => switch(channel, dry_run, yes),
         Command::Daemon { dry_run } => daemon(dry_run),
+        Command::Pair { timeout } => pair(timeout),
     }
 }
 
@@ -489,6 +503,130 @@ fn print_event(event: &Event) {
         Event::NothingToFollow => println!("No other device to move."),
         Event::Refused(e) => println!("Not following: {e}"),
     }
+}
+
+/// Seconds to wait for the passkey to be entered and the pairing to finish.
+const PAIRING_TIMEOUT_S: u64 = 90;
+
+fn pair(timeout: u8) -> anyhow::Result<()> {
+    let backend = backend()?;
+    let interface = discover(&backend)
+        .into_iter()
+        .find_map(|n| match n {
+            Node::Receiver {
+                interface,
+                kind: Some(ReceiverKind::Bolt),
+                ..
+            } => Some(interface),
+            _ => None,
+        })
+        .context("no Bolt receiver found (on Linux, check udev/README.md)")?;
+    let mut ch = Channel::new(backend.open(&interface)?);
+    let mut session = Session::new(&mut ch);
+
+    println!("Put the device in pairing mode: select the Easy-Switch channel to use");
+    println!("and hold its key until the light blinks fast.");
+    session
+        .start_discovery(timeout)
+        .context("cannot start discovery")?;
+    println!("Looking for devices in pairing mode ({timeout} s)...");
+    let device = match wait_for_device(&mut session, timeout) {
+        Ok(d) => d,
+        Err(e) => {
+            let _ = session.cancel_discovery();
+            return Err(e);
+        }
+    };
+    println!(
+        "Found {} ({:?}, wpid {:04X}).",
+        device.name, device.info.kind, device.info.wpid
+    );
+    if !confirm_pair(&device)? {
+        let _ = session.cancel_discovery();
+        println!("Cancelled. The device leaves pairing mode on its own.");
+        return Ok(());
+    }
+    session.pair(&device).context("cannot start pairing")?;
+    let result = wait_for_pairing(&mut session, &device);
+    if result.is_err() {
+        let _ = session.cancel_pairing();
+    }
+    result
+}
+
+fn wait_for_device(
+    session: &mut Session<'_, HidapiTransport>,
+    timeout: u8,
+) -> anyhow::Result<DiscoveredDevice> {
+    use std::time::{Duration, Instant};
+    // A few seconds of grace: notifications can arrive late.
+    let deadline = Instant::now() + Duration::from_secs(u64::from(timeout) + 5);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match session.next_event(remaining)? {
+            Some(pairing::Event::Found(d)) => return Ok(d),
+            Some(pairing::Event::DiscoveryEnded(Some(e))) => bail!("discovery ended: {e:?}"),
+            Some(pairing::Event::DiscoveryEnded(None)) => bail!("no device in pairing mode found"),
+            Some(_) => {}
+            None => bail!("no device in pairing mode found"),
+        }
+    }
+}
+
+fn wait_for_pairing(
+    session: &mut Session<'_, HidapiTransport>,
+    device: &DiscoveredDevice,
+) -> anyhow::Result<()> {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(PAIRING_TIMEOUT_S);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match session.next_event(remaining)? {
+            Some(pairing::Event::Passkey(passkey)) => print_passkey(device, &passkey),
+            Some(pairing::Event::Paired { slot }) => {
+                println!("Paired {} in receiver slot {slot}.", device.name);
+                return Ok(());
+            }
+            Some(pairing::Event::PairingEnded { state, error }) => {
+                bail!("pairing failed (status {state:#04x}, error {error:?})")
+            }
+            Some(_) => {}
+            None => bail!("pairing timed out"),
+        }
+    }
+}
+
+fn print_passkey(device: &DiscoveredDevice, passkey: &str) {
+    if pairing::is_keyboard_auth(device.info.authentication) {
+        println!("On {}, type {passkey} and press Enter.", device.name);
+        return;
+    }
+    match pairing::mouse_clicks(passkey) {
+        Some(clicks) => {
+            let spelled: Vec<&str> = clicks
+                .chars()
+                .map(|c| if c == 'R' { "right" } else { "left" })
+                .collect();
+            println!("On {}, click in this order:", device.name);
+            println!("  {}", spelled.join(", "));
+            println!("then press left and right together.");
+        }
+        None => println!("Passkey: {passkey}"),
+    }
+}
+
+fn confirm_pair(device: &DiscoveredDevice) -> anyhow::Result<bool> {
+    use std::io::Write;
+    println!(
+        "{} will be paired with this receiver on its selected Easy-Switch channel,",
+        device.name
+    );
+    println!("replacing the host stored on that channel.");
+    print!("Type 'yes' to pair: ");
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    Ok(answer.trim().eq_ignore_ascii_case("yes"))
 }
 
 #[cfg(test)]

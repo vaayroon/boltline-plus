@@ -1,13 +1,17 @@
 //! Bolt receiver pairing: discovery, pairing and unpairing.
 //!
 //! Message layouts are described in `docs/protocolo.md` ("Bolt pairing").
-//! This module has no I/O: it builds the register writes and parses the
-//! receiver notifications. Byte positions in comments count the whole frame
-//! (byte 3 is the address/status byte, `params()[0]` is byte 4).
+//! The parsers and builders do no I/O; [`Session`] drives them over a
+//! [`Channel`]. Byte positions in comments count the whole frame (byte 3 is
+//! the address/status byte, `params()[0]` is byte 4).
 
+use std::time::Duration;
+
+use crate::channel::Channel;
 use crate::error::Error;
 use crate::message::{Message, RECEIVER_INDEX, ReportKind};
 use crate::receiver::DeviceKind;
+use crate::transport::Transport;
 
 /// HID++ 1.0 sub-ID for a short register write.
 const WRITE_SHORT: u8 = 0x80;
@@ -309,6 +313,109 @@ impl DiscoveryCollector {
     }
 }
 
+/// Something a pairing [`Session`] observed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    DiscoveryRunning,
+    DiscoveryEnded(Option<PairingError>),
+    /// A device in pairing mode was found.
+    Found(DiscoveredDevice),
+    PairingInProgress,
+    /// The passkey the user must enter on the device being paired.
+    Passkey(String),
+    /// The user pressed a passkey key (layout of the notification unknown).
+    PasskeyPressed,
+    Paired {
+        slot: u8,
+    },
+    PairingEnded {
+        state: u8,
+        error: Option<PairingError>,
+    },
+}
+
+/// Drives discovery and pairing on one Bolt receiver.
+pub struct Session<'a, T> {
+    channel: &'a mut Channel<T>,
+    collector: DiscoveryCollector,
+}
+
+impl<'a, T: Transport> Session<'a, T> {
+    pub fn new(channel: &'a mut Channel<T>) -> Self {
+        Self {
+            channel,
+            collector: DiscoveryCollector::default(),
+        }
+    }
+
+    /// Starts discovery for `timeout_s` seconds.
+    pub fn start_discovery(&mut self, timeout_s: u8) -> Result<(), Error> {
+        self.collector = DiscoveryCollector::default();
+        self.channel.request(&start_discovery(timeout_s)?).map(drop)
+    }
+
+    pub fn cancel_discovery(&mut self) -> Result<(), Error> {
+        self.channel.request(&cancel_discovery()?).map(drop)
+    }
+
+    /// Pairs a device found by discovery. The receiver picks the slot.
+    pub fn pair(&mut self, device: &DiscoveredDevice) -> Result<(), Error> {
+        self.channel.request(&pair(&device.info)?).map(drop)
+    }
+
+    pub fn cancel_pairing(&mut self) -> Result<(), Error> {
+        self.channel.request(&cancel_pairing()?).map(drop)
+    }
+
+    /// Waits up to `timeout` for the next pairing-related event. Returns
+    /// `None` on timeout; other messages are skipped.
+    pub fn next_event(&mut self, timeout: Duration) -> Result<Option<Event>, Error> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            let Some(msg) = self.channel.next_message(remaining)? else {
+                return Ok(None);
+            };
+            if msg.device_index() != RECEIVER_INDEX {
+                continue;
+            }
+            if let Some(event) = self.event(&msg) {
+                return Ok(Some(event));
+            }
+        }
+    }
+
+    fn event(&mut self, msg: &Message) -> Option<Event> {
+        if let Some(s) = parse_discovery_status(msg) {
+            return Some(if s.running {
+                Event::DiscoveryRunning
+            } else {
+                Event::DiscoveryEnded(s.error)
+            });
+        }
+        if let Some(d) = parse_discovered(msg) {
+            return self.collector.feed(d).map(Event::Found);
+        }
+        if let Some(p) = parse_passkey(msg) {
+            return Some(Event::Passkey(p));
+        }
+        if msg.sub_id() == PASSKEY_PRESSED_SUB_ID {
+            return Some(Event::PasskeyPressed);
+        }
+        parse_pairing_status(msg).map(|s| match s.state {
+            PairingState::InProgress => Event::PairingInProgress,
+            PairingState::Paired { slot } => Event::Paired { slot },
+            PairingState::Ended(state) => Event::PairingEnded {
+                state,
+                error: s.error,
+            },
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -482,5 +589,70 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].name, "MX Master 3S For Mac");
         assert_eq!(found[0].info.address, ADDRESS);
+    }
+
+    mod session {
+        use super::*;
+        use crate::channel::tests::MockTransport;
+
+        fn raw(bytes: &[u8]) -> Vec<u8> {
+            frame(bytes).encode()
+        }
+
+        #[test]
+        fn discovers_pairs_and_reports_passkey_and_slot() {
+            let mut mock = MockTransport::default();
+            // Ack of the discovery write, then notifications.
+            mock.reads.push_back(raw(&[0x10, 0xFF, 0x80, 0xC0]));
+            mock.reads.push_back(raw(&[0x10, 0xFF, 0x53, 0x00]));
+            mock.reads
+                .push_back(raw(&[0x10, 0x01, 0x41, 0x10, 0x01, 0x78, 0xb3])); // unrelated
+            mock.reads.push_back(info_frame(3, 0x00).encode());
+            mock.reads.push_back(name_frame(3, 1, 4, b"Test").encode());
+            // Ack of the pair write, then pairing notifications.
+            mock.reads.push_back(raw(&[0x11, 0xFF, 0x82, 0xC1]));
+            mock.reads.push_back(raw(&[0x11, 0xFF, 0x54, 0x00]));
+            mock.reads.push_back(raw(&[
+                0x11, 0xFF, 0x4D, 0x00, b'0', b'0', b'0', b'5', b'1', b'3',
+            ]));
+            let mut paired = vec![0x11, 0xFF, 0x54, 0x02, 0, 0, 0, 0, 0, 0, 0, 0x04];
+            paired.resize(20, 0);
+            mock.reads.push_back(paired);
+            let mut ch = Channel::new(mock).with_timeout(Duration::from_millis(50));
+            let mut s = Session::new(&mut ch);
+            let t = Duration::from_millis(20);
+
+            s.start_discovery(30).unwrap();
+            assert_eq!(s.next_event(t).unwrap(), Some(Event::DiscoveryRunning));
+            let Some(Event::Found(device)) = s.next_event(t).unwrap() else {
+                panic!("expected a device");
+            };
+            assert_eq!(device.name, "Test");
+            s.pair(&device).unwrap();
+            assert_eq!(s.next_event(t).unwrap(), Some(Event::PairingInProgress));
+            assert_eq!(
+                s.next_event(t).unwrap(),
+                Some(Event::Passkey("000513".into()))
+            );
+            assert_eq!(s.next_event(t).unwrap(), Some(Event::Paired { slot: 4 }));
+            assert_eq!(s.next_event(t).unwrap(), None);
+
+            let written = &ch.transport().written;
+            assert_eq!(written[0], start_discovery(30).unwrap().encode());
+            assert_eq!(written[1], pair(&device.info).unwrap().encode());
+        }
+
+        #[test]
+        fn receiver_error_on_write_is_returned() {
+            let mut mock = MockTransport::default();
+            // HID++ 1.0 error: invalid value for register 0xC0.
+            mock.reads
+                .push_back(raw(&[0x10, 0xFF, 0x8F, 0x80, 0xC0, 0x03]));
+            let mut ch = Channel::new(mock).with_timeout(Duration::from_millis(50));
+
+            let err = Session::new(&mut ch).start_discovery(30).unwrap_err();
+
+            assert!(matches!(err, Error::Protocol(_)));
+        }
     }
 }
