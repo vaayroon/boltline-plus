@@ -291,3 +291,61 @@ Possible solution, not implemented: the daemon on the destination host
 sees the mouse arrive (`0x1d4b` event) and tells the daemon on the origin
 host over the network to move the keyboard. Needs host discovery and
 authenticated messages.
+
+## Bolt pairing (from public sources, not yet verified on hardware)
+
+Protocol facts collected from the behaviour of Solaar (commit `e7304c4`) and
+logiops (commit `d3a6685`), both GPL, read for protocol facts only. Nothing
+here is verified on our devices yet; captures will replace these notes.
+Byte numbers count the whole frame from 0 (byte 0 = report ID, byte 2 =
+sub-ID, byte 3 = address/status, payload from byte 4).
+
+### Requirements
+
+- Receiver notification flags (register `0x00`, 3 bytes) must include
+  wireless notifications (`0x000100`). Our receiver already reports
+  `00 01 00`.
+- The device must be in pairing mode: hold its Easy-Switch key until the
+  LED blinks fast. Pairing is believed (inferred) to replace whatever host
+  is stored on the device's **currently selected** channel.
+
+### Discovery
+
+| Step | Message |
+|---|---|
+| Start | short write register `0xC0`: `10 FF 80 C0 <timeout s> 01 00` |
+| Cancel | short write register `0xC0`: `10 FF 80 C0 <timeout or 0> 02 00` |
+| Status | notification `0x53`: byte 3 `00` = running, other = ended; error `01` timeout / `02` failed in byte 4 or 5 (sources disagree) |
+| Device info | notification `0x4F` (long), byte 5 = `00`: bytes 3-4 sequence, byte 7 kind, bytes 8-9 wpid (LE), bytes 10-15 radio address, byte 18 authentication (bit `0x01` = passkey typed on a keyboard, clear = mouse clicks) |
+| Device name | notification `0x4F`, byte 5 = chunk number ≥ 1: byte 6 total length, bytes 7.. up to 13 name bytes per chunk; only chunks with the same sequence as the info part belong to it |
+
+### Pairing
+
+| Step | Message |
+|---|---|
+| Pair | long write register `0xC1`: byte 4 `01`, byte 5 slot (`00`, believed to mean "receiver picks"), bytes 6-11 radio address from `0x4F`, byte 12 authentication byte from `0x4F`, byte 13 passkey entropy (20 for keyboards, 10 for mice; one source has them swapped) |
+| Cancel | long write register `0xC1` with byte 4 `02` |
+| Passkey | notification `0x4D`: bytes 4-9 = six ASCII digits |
+| Key press progress | notification `0x4E` (layout unknown) |
+| Status | notification `0x54`: byte 3 `00` = in progress, `02` = paired (byte 11 = new slot), other = ended; error byte as in `0x53` |
+| Then | connection notification `0x41` for the new slot |
+
+Entering the passkey:
+
+- Keyboard: type the six digits on the device being paired, then Enter.
+- Mouse: the six digits as a decimal number, written as a 10-bit binary
+  number, most significant bit first; `1` = right click, `0` = left click;
+  then press both buttons together.
+
+### Unpairing
+
+Long write register `0xC1` with byte 4 `03` and byte 5 = slot. Only that
+slot is removed. The notification that follows is not confirmed (possibly
+`0x40` from that slot).
+
+### Open questions
+
+Error byte position in `0x53`/`0x54`, entropy per device kind, meaning of
+slot `00`, full set of `0x54` status values, layout of `0x4E`, size of the
+discovery sequence number, timeout units, and what happens when pairing a
+device that this receiver already has on another channel.
