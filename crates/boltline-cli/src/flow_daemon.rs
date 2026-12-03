@@ -10,8 +10,9 @@ use desktop::edge::{self, Edge};
 use desktop::{Pointer, Screen};
 use flow::config::{Config, Side, config_dir, load_or_create_identity};
 use flow::link::unhex;
+use flow::message::Route;
 use flow::peer;
-use flow::session::{Event, ReceiverId, Session, SessionConfig};
+use flow::session::{Event, Local, Session, SessionConfig};
 use hidpp::switch::{current_receiver, plan_to_peer};
 use hidpp::transport::hidapi::HidBackend;
 
@@ -65,7 +66,7 @@ pub fn start(dry_run: bool) {
     });
 }
 
-type Prepared = (Session, Receiver<Event>, Edge, Vec<ReceiverId>);
+type Prepared = (Session, Receiver<Event>, Edge, Local);
 
 fn prepare() -> anyhow::Result<Option<Prepared>> {
     let dir = config_dir()?;
@@ -86,7 +87,7 @@ fn prepare() -> anyhow::Result<Option<Prepared>> {
     let listener = std::net::TcpListener::bind(("0.0.0.0", config.port))
         .with_context(|| format!("cannot listen on port {}", config.port))?;
     let own = HidBackend::new()
-        .map(|b| local_receivers(&b))
+        .map(|b| local_info(&b))
         .unwrap_or_default();
     let (session, events) = Session::start(
         listener,
@@ -107,18 +108,23 @@ fn prepare() -> anyhow::Result<Option<Prepared>> {
     Ok(Some((session, events, edge_of(side), own)))
 }
 
-/// Receivers this computer's connected devices are using now.
-fn local_receivers(backend: &HidBackend) -> Vec<ReceiverId> {
+/// Receivers this computer's connected devices use now, and the channel
+/// each of them uses to reach this computer.
+fn local_info(backend: &HidBackend) -> Local {
     let Ok(targets) = switch_targets(backend) else {
-        return Vec::new();
+        return Local::default();
     };
-    let mut out: Vec<ReceiverId> = Vec::new();
+    let mut out = Local::default();
     for c in candidates(&targets) {
         if let Some(r) = current_receiver(&c) {
-            if !out.contains(&r) {
-                out.push(r);
+            if !out.receivers.contains(&r) {
+                out.receivers.push(r);
             }
         }
+        out.routes.push(Route {
+            device: c.name.to_owned(),
+            channel: c.host.current + 1,
+        });
     }
     out
 }
@@ -145,16 +151,10 @@ struct State {
     /// False right after a switch or an entry, until the pointer moves away
     /// from the edge: one crossing gives one switch.
     armed: bool,
-    own_receivers: Vec<ReceiverId>,
+    own: Local,
 }
 
-fn run(
-    session: &Session,
-    events: &Receiver<Event>,
-    edge: Edge,
-    mut own_receivers: Vec<ReceiverId>,
-    dry_run: bool,
-) {
+fn run(session: &Session, events: &Receiver<Event>, edge: Edge, mut own: Local, dry_run: bool) {
     let mut desktop_problem = Notice::default();
     let mut receivers_at = Instant::now();
     loop {
@@ -181,7 +181,7 @@ fn run(
             screens: Vec::new(),
             screens_at: Instant::now() - SCREENS_EVERY,
             armed: true,
-            own_receivers: own_receivers.clone(),
+            own: own.clone(),
         });
         loop {
             if let Err(e) = step(session, events, pointer.as_mut(), &mut state) {
@@ -192,7 +192,7 @@ fn run(
                 receivers_at = Instant::now();
                 let st = state.as_mut().expect("set above");
                 refresh_receivers(session, st);
-                own_receivers.clone_from(&st.own_receivers);
+                own.clone_from(&st.own);
             }
             std::thread::sleep(POLL);
         }
@@ -206,10 +206,10 @@ fn refresh_receivers(session: &Session, state: &mut State) {
     let Ok(backend) = HidBackend::new() else {
         return;
     };
-    let found = local_receivers(&backend);
-    if !found.is_empty() && found != state.own_receivers {
-        state.own_receivers = found.clone();
-        session.set_own_receivers(found);
+    let found = local_info(&backend);
+    if !found.routes.is_empty() && found != state.own {
+        state.own = found.clone();
+        session.set_own(found);
     }
 }
 
@@ -317,7 +317,12 @@ fn cross(session: &Session, st: &State, position: u16) -> anyhow::Result<()> {
         anyhow::bail!("cannot read {} right now", unreadable.join(", "));
     }
     let candidates = candidates(&targets);
-    let moves = plan_to_peer(&candidates, &session.peer_receivers())?;
+    let routes: Vec<(String, u8)> = session
+        .peer_routes()
+        .into_iter()
+        .map(|r| (r.device, r.channel))
+        .collect();
+    let moves = plan_to_peer(&candidates, &session.peer_receivers(), &routes)?;
     if moves.is_empty() {
         anyhow::bail!("no device to move");
     }
@@ -385,7 +390,7 @@ mod tests {
                 keys: flow::link::generate_keypair().unwrap(),
                 handshake_deadline: Duration::from_millis(200),
             },
-            vec![],
+            Local::default(),
         )
         .unwrap()
         .0
@@ -407,7 +412,7 @@ mod tests {
             screens: fake.screens().unwrap(),
             screens_at: Instant::now(),
             armed: true,
-            own_receivers: vec![],
+            own: Local::default(),
         });
         drain(&session, &events, Some(&mut fake), &mut state);
         session.stop();
@@ -449,8 +454,9 @@ mod tests {
             keys,
             handshake_deadline: Duration::from_millis(500),
         };
-        let (a, arx) = Session::start(la, cfg(ab, ka.clone(), kb.public.clone()), vec![]).unwrap();
-        let (b, brx) = Session::start(lb, cfg(aa, kb, ka.public), vec![]).unwrap();
+        let (a, arx) =
+            Session::start(la, cfg(ab, ka.clone(), kb.public.clone()), Local::default()).unwrap();
+        let (b, brx) = Session::start(lb, cfg(aa, kb, ka.public), Local::default()).unwrap();
         for rx in [&arx, &brx] {
             loop {
                 if let Event::Connected { .. } = rx.recv_timeout(Duration::from_secs(5)).unwrap() {
@@ -467,7 +473,7 @@ mod tests {
             screens: fake.screens().unwrap(),
             screens_at: Instant::now(),
             armed: true,
-            own_receivers: vec![],
+            own: Local::default(),
         });
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {

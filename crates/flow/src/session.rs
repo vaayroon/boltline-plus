@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use crate::Error;
 use crate::link::{Keypair, LinkReader, LinkWriter, Role, handshake, hex, unhex, with_deadline};
-use crate::message::Message;
+use crate::message::{Message, Route};
 use crate::peer::exchange_hello;
 
 /// Time between pings.
@@ -32,6 +32,15 @@ const MAX_HANDSHAKES: usize = 8;
 
 /// Identity of a receiver, from the devices' host descriptors.
 pub type ReceiverId = [u8; 6];
+
+/// What one computer tells the other about its devices.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Local {
+    /// Receivers its connected devices use.
+    pub receivers: Vec<ReceiverId>,
+    /// Channel each connected device uses to reach it.
+    pub routes: Vec<Route>,
+}
 
 /// Settings of a session.
 #[derive(Debug)]
@@ -89,8 +98,8 @@ struct Shared {
     current: Mutex<Option<Current>>,
     generation: AtomicU64,
     last_seen: Mutex<Instant>,
-    own_receivers: Mutex<Vec<ReceiverId>>,
-    peer_receivers: Mutex<Vec<ReceiverId>>,
+    own: Mutex<Local>,
+    peer: Mutex<Local>,
     /// The `Enter` waiting for its answer: its id and who waits.
     entered: Mutex<Option<(u32, Sender<()>)>>,
     next_enter: AtomicU32,
@@ -117,7 +126,7 @@ impl Session {
     pub fn start(
         listener: TcpListener,
         config: SessionConfig,
-        own_receivers: Vec<ReceiverId>,
+        own: Local,
     ) -> Result<(Session, Receiver<Event>), Error> {
         listener.set_nonblocking(true)?;
         let (tx, rx) = mpsc::channel();
@@ -128,8 +137,8 @@ impl Session {
             current: Mutex::new(None),
             generation: AtomicU64::new(0),
             last_seen: Mutex::new(Instant::now()),
-            own_receivers: Mutex::new(own_receivers),
-            peer_receivers: Mutex::new(Vec::new()),
+            own: Mutex::new(own),
+            peer: Mutex::new(Local::default()),
             entered: Mutex::new(None),
             next_enter: AtomicU32::new(1),
             handshakes: AtomicUsize::new(0),
@@ -153,15 +162,21 @@ impl Session {
 
     /// Receivers the peer reported as its own.
     pub fn peer_receivers(&self) -> Vec<ReceiverId> {
-        lock(&self.shared.peer_receivers).clone()
+        lock(&self.shared.peer).receivers.clone()
     }
 
-    /// Updates this computer's receivers and tells the peer.
-    pub fn set_own_receivers(&self, receivers: Vec<ReceiverId>) {
+    /// Channels the peer reported for its connected devices.
+    pub fn peer_routes(&self) -> Vec<Route> {
+        lock(&self.shared.peer).routes.clone()
+    }
+
+    /// Updates what this computer reports and tells the peer.
+    pub fn set_own(&self, own: Local) {
         let message = Message::Receivers {
-            receivers: encode_receivers(&receivers),
+            receivers: encode_receivers(&own.receivers),
+            routes: own.routes.clone(),
         };
-        *lock(&self.shared.own_receivers) = receivers;
+        *lock(&self.shared.own) = own;
         let _ = self.shared.send(&message);
     }
 
@@ -236,10 +251,15 @@ impl Shared {
         stream.set_read_timeout(Some(cfg.handshake_deadline))?;
         stream.set_write_timeout(Some(cfg.handshake_deadline))?;
         let guard = stream.try_clone()?;
-        let own = encode_receivers(&lock(&self.own_receivers));
+        let own = lock(&self.own).clone();
         let (link, hello) = with_deadline(&guard, cfg.handshake_deadline, || {
             let mut link = handshake(stream, role, &cfg.keys, Some(&cfg.peer_key))?;
-            let hello = exchange_hello(&mut link, cfg.listen_port, own)?;
+            let hello = exchange_hello(
+                &mut link,
+                cfg.listen_port,
+                encode_receivers(&own.receivers),
+                own.routes,
+            )?;
             Ok((link, hello))
         })?;
         let address = link.stream().peer_addr()?;
@@ -249,7 +269,10 @@ impl Shared {
         let (reader, writer) = link.split()?;
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let peer = decode_receivers(&hello.receivers);
-        *lock(&self.peer_receivers) = peer.clone();
+        *lock(&self.peer) = Local {
+            receivers: peer.clone(),
+            routes: hello.routes,
+        };
         *lock(&self.last_seen) = Instant::now();
         let old = lock(&self.current).replace(Current { generation, writer });
         if let Some(old) = old {
@@ -379,9 +402,12 @@ fn read_loop(shared: &Arc<Shared>, mut reader: LinkReader, generation: u64) {
                     tracing::debug!(id, "ignoring a late answer to an entry");
                 }
             }
-            Message::Receivers { receivers } => {
+            Message::Receivers { receivers, routes } => {
                 let list = decode_receivers(&receivers);
-                *lock(&shared.peer_receivers) = list.clone();
+                *lock(&shared.peer) = Local {
+                    receivers: list.clone(),
+                    routes,
+                };
                 shared.event(Event::PeerReceivers(list));
             }
             other => tracing::debug!(?other, "ignoring message"),
@@ -426,7 +452,14 @@ mod tests {
         receivers: Vec<ReceiverId>,
     ) -> Result<(Session, Receiver<Event>), Error> {
         let c = config(&listener, peer, keys, peer_key);
-        Session::start(listener, c, receivers)
+        Session::start(
+            listener,
+            c,
+            Local {
+                receivers,
+                routes: vec![],
+            },
+        )
     }
 
     fn start_pair(a_rx: Vec<ReceiverId>, b_rx: Vec<ReceiverId>) -> Pair {
@@ -460,7 +493,13 @@ mod tests {
         assert_eq!(p.a.0.peer_receivers(), vec![B_RX]);
         assert_eq!(p.b.0.peer_receivers(), vec![A_RX]);
 
-        p.a.0.set_own_receivers(vec![A_RX, [1; 6]]);
+        p.a.0.set_own(Local {
+            receivers: vec![A_RX, [1; 6]],
+            routes: vec![Route {
+                device: "MX Keys S".into(),
+                channel: 1,
+            }],
+        });
         let got = loop {
             match p.b.1.recv_timeout(Duration::from_secs(5)).unwrap() {
                 Event::PeerReceivers(r) if r.len() == 2 => break r,
@@ -468,6 +507,13 @@ mod tests {
             }
         };
         assert_eq!(got, vec![A_RX, [1; 6]]);
+        assert_eq!(
+            p.b.0.peer_routes(),
+            vec![Route {
+                device: "MX Keys S".into(),
+                channel: 1
+            }]
+        );
         p.a.0.stop();
         p.b.0.stop();
     }

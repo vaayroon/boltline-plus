@@ -37,11 +37,16 @@ before implementation (see `odd/tasks/flow.md`).
 
 ### Which channel leads to the peer
 
-Each device may use a different Easy-Switch channel for the peer. The
-daemons tell each other the identities of their own receivers (the 6 bytes
-each device stores per channel in Hosts Info, see `docs/protocolo.md`),
-learned from the devices connected to them. For each device, the target
-is the paired channel whose receiver the peer reported. If the peer reported
+Each device may use a different Easy-Switch channel for the peer. While a
+device is connected to a computer, that computer's daemon knows the channel
+the device uses to reach it; the daemons tell each other these routes
+(device name and channel) and the identities of their own receivers (the 6
+bytes each device stores per channel in Hosts Info, see
+`docs/protocolo.md`). For each device, the target is the channel the peer
+reported for it. A receiver identity alone is not enough: after an unpair,
+a stale channel still names the same receiver as the real one. Without a
+route for the device, the target is the paired channel whose receiver the
+peer reported. If the peer reported
 none yet (its devices have never been connected while its daemon ran), the
 target is the only paired channel whose receiver differs from the current
 one. With no match or several matches, nothing is switched. The result
@@ -135,10 +140,12 @@ JSON inside the encrypted frames, so the set can grow:
 
 - `PairCommit { digest }`, `PairNonce { nonce }`, `PairReveal { nonce }`:
   only while pairing, before `Hello` (see Pairing); hex strings.
-- `Hello { version, listen_port, receivers }`: first message after the
+- `Hello { version, listen_port, receivers, routes }`: first message after the
   handshake (after the pairing exchange when pairing); `receivers` lists
   this computer's receiver identities in hex and may be absent.
-- `Receivers { receivers }`: the list changed.
+- `Receivers { receivers, routes }`: the lists changed. `routes` (also in
+  `Hello`, may be absent) holds `{ device, channel }` for each device
+  connected to the sender: the 1-based channel it uses to reach the sender.
 - `Ping`, `Pong`: liveness.
 - `Enter { id, position }`: the pointer comes to the receiving computer
   through its edge facing the sender, at `position` (0..=10000).

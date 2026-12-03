@@ -20,6 +20,9 @@ pub enum Message {
         /// leads here.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         receivers: Vec<String>,
+        /// Channel each connected device uses to reach this computer.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        routes: Vec<Route>,
     },
     Ping,
     Pong,
@@ -38,6 +41,8 @@ pub enum Message {
     /// This computer's receivers changed (same content as in `Hello`).
     Receivers {
         receivers: Vec<String>,
+        #[serde(default)]
+        routes: Vec<Route>,
     },
     /// The pointer is coming to the receiver of this message through the
     /// edge facing the sender, at `position` along it (0..=10000). `id`
@@ -51,6 +56,14 @@ pub enum Message {
     Entered {
         id: u32,
     },
+}
+
+/// The Easy-Switch channel (1-based) a device uses to reach the computer
+/// that reports it, seen while the device is connected there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Route {
+    pub device: String,
+    pub channel: u8,
 }
 
 impl Message {
@@ -73,6 +86,7 @@ mod tests {
             version: PROTOCOL_VERSION,
             listen_port: 58710,
             receivers: vec![],
+            routes: vec![],
         };
         assert_eq!(
             String::from_utf8(hello.encode()).unwrap(),
@@ -98,7 +112,8 @@ mod tests {
             Message::Hello {
                 version: 1,
                 listen_port: 1,
-                receivers: vec!["1bea038854e8".into()]
+                receivers: vec!["1bea038854e8".into()],
+                routes: vec![]
             }
         );
         assert!(matches!(

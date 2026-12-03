@@ -445,6 +445,7 @@ mod tests {
             version: 1,
             listen_port: 58710,
             receivers: vec![],
+            routes: vec![],
         };
         ia.send(&hello).unwrap();
         assert_eq!(ib.recv().unwrap(), hello);

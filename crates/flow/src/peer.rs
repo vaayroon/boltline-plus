@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use crate::Error;
 use crate::link::{Keypair, Link, Role, handshake, pairing_exchange, with_deadline};
-use crate::message::{Message, PROTOCOL_VERSION};
+use crate::message::{Message, PROTOCOL_VERSION, Route};
 
 /// How long to wait for the other computer before giving up.
 pub const TIMEOUT: Duration = Duration::from_secs(5);
@@ -55,6 +55,7 @@ fn prepare(stream: &TcpStream) -> Result<(), Error> {
 pub(crate) struct Hello {
     pub listen_port: u16,
     pub receivers: Vec<String>,
+    pub routes: Vec<Route>,
 }
 
 /// Both sides send `Hello` and read the other's.
@@ -62,20 +63,24 @@ pub(crate) fn exchange_hello(
     link: &mut Link<TcpStream>,
     listen_port: u16,
     receivers: Vec<String>,
+    routes: Vec<Route>,
 ) -> Result<Hello, Error> {
     link.send(&Message::Hello {
         version: PROTOCOL_VERSION,
         listen_port,
         receivers,
+        routes,
     })?;
     match link.recv()? {
         Message::Hello {
             version,
             listen_port,
             receivers,
+            routes,
         } if version == PROTOCOL_VERSION => Ok(Hello {
             listen_port,
             receivers,
+            routes,
         }),
         Message::Hello { version, .. } => Err(Error::Protocol(format!(
             "the other computer speaks version {version}, this one {PROTOCOL_VERSION}"
@@ -86,7 +91,7 @@ pub(crate) fn exchange_hello(
 
 fn pairing(mut link: Link<TcpStream>, role: Role, listen_port: u16) -> Result<Pairing, Error> {
     let code = pairing_exchange(&mut link, role)?;
-    let peer_port = exchange_hello(&mut link, listen_port, vec![])?.listen_port;
+    let peer_port = exchange_hello(&mut link, listen_port, vec![], vec![])?.listen_port;
     let mut address = link.stream().peer_addr()?;
     address.set_port(peer_port);
     Ok(Pairing {
@@ -139,7 +144,7 @@ pub fn serve_one(
     let guard = stream.try_clone()?;
     let mut link = with_deadline(&guard, TIMEOUT, || {
         let mut link = handshake(stream, Role::Responder, keys, Some(pinned))?;
-        exchange_hello(&mut link, listen_port, vec![])?;
+        exchange_hello(&mut link, listen_port, vec![], vec![])?;
         Ok(link)
     })?;
     loop {
@@ -173,7 +178,7 @@ pub fn ping(
     let stream = TcpStream::connect_timeout(&address, TIMEOUT)?;
     prepare(&stream)?;
     let mut link = handshake(stream, Role::Initiator, keys, Some(pinned))?;
-    exchange_hello(&mut link, listen_port, vec![])?;
+    exchange_hello(&mut link, listen_port, vec![], vec![])?;
     let start = Instant::now();
     link.send(&Message::Ping)?;
     match link.recv()? {
@@ -249,6 +254,7 @@ mod tests {
             version: PROTOCOL_VERSION + 1,
             listen_port: 2222,
             receivers: vec![],
+            routes: vec![],
         })
         .unwrap();
         let result = server.join().unwrap();

@@ -161,19 +161,30 @@ pub fn peer_channel(
 }
 
 /// Validates moving every candidate to its own channel towards the paired
-/// computer (see [`peer_channel`]), with the same checks as [`plan`].
+/// computer, with the same checks as [`plan`]. The channel is the one the
+/// peer reported for that device in `peer_channels` (device name, 1-based
+/// channel: the channel the device used while connected to the peer), or
+/// else the one found by [`peer_channel`].
 /// Fails if any device cannot switch: then nothing must be switched.
 pub fn plan_to_peer<'a>(
     candidates: &[SwitchCandidate<'a>],
     peer_receivers: &[[u8; 6]],
+    peer_channels: &[(String, u8)],
 ) -> Result<Vec<Move<'a>>, SwitchError> {
     if candidates.is_empty() {
         return Err(SwitchError::NoDevices);
     }
     let mut moves = Vec::new();
     for c in candidates {
-        let channel = peer_channel(c, peer_receivers)?;
-        if channel - 1 == c.host.current {
+        let reported = peer_channels
+            .iter()
+            .find(|(device, _)| device == c.name)
+            .map(|(_, channel)| *channel);
+        let channel = match reported {
+            Some(channel) => channel,
+            None => peer_channel(c, peer_receivers)?,
+        };
+        if channel.checked_sub(1) == Some(c.host.current) {
             // The device is connected here, so its current receiver is this
             // computer's: a peer claiming it is wrong, and skipping the
             // device would move only part of them.
@@ -313,7 +324,7 @@ mod tests {
             channels_to("MX Master 3S", 0, &[Some(RX_A), None, Some(RX_B)]),
         ];
         assert_eq!(
-            plan_to_peer(&c, &[RX_B]).unwrap(),
+            plan_to_peer(&c, &[RX_B], &[]).unwrap(),
             vec![
                 Move {
                     name: "MX Keys S",
@@ -329,6 +340,55 @@ mod tests {
         );
     }
 
+    /// The keyboard after the pairing tests: channel 3 still names
+    /// receiver A, but only channel 1 really reaches it. Seen from the other
+    /// computer (receiver B, channel 2), the receiver alone is ambiguous;
+    /// the channel the peer reported decides.
+    #[test]
+    fn plan_to_peer_uses_the_channel_the_peer_reported() {
+        let c = [channels_to(
+            "MX Keys S",
+            1,
+            &[Some(RX_A), Some(RX_B), Some(RX_A)],
+        )];
+        assert!(matches!(
+            plan_to_peer(&c, &[RX_A], &[]),
+            Err(SwitchError::AmbiguousPeerChannel { .. })
+        ));
+        assert_eq!(
+            plan_to_peer(&c, &[RX_A], &[("MX Keys S".into(), 1)]).unwrap(),
+            vec![Move {
+                name: "MX Keys S",
+                from: 1,
+                to: 0
+            }]
+        );
+        // Another device's report does not apply.
+        assert!(plan_to_peer(&c, &[RX_A], &[("MX Master 3S".into(), 1)]).is_err());
+    }
+
+    #[test]
+    fn reported_channel_still_goes_through_the_safety_checks() {
+        let c = [channels_to("k", 1, &[None, Some(RX_B), Some(RX_A)])];
+        assert!(matches!(
+            plan_to_peer(&c, &[], &[("k".into(), 1)]),
+            Err(SwitchError::NotPaired { .. })
+        ));
+        assert!(matches!(
+            plan_to_peer(&c, &[], &[("k".into(), 2)]),
+            Err(SwitchError::NoPeerChannel { .. })
+        ));
+        assert!(matches!(
+            plan_to_peer(&c, &[], &[("k".into(), 9)]),
+            Err(SwitchError::NoSuchChannel { .. })
+        ));
+        let stale = [channels_to("k", 0, &[Some(RX_A), Some(RX_B), Some(RX_A)])];
+        assert!(matches!(
+            plan_to_peer(&stale, &[], &[("k".into(), 3)]),
+            Err(SwitchError::SameReceiver { .. })
+        ));
+    }
+
     #[test]
     fn plan_to_peer_refuses_everything_if_one_device_cannot_go() {
         let c = [
@@ -336,10 +396,10 @@ mod tests {
             channels_to("MX Master 3S", 0, &[Some(RX_A), None, None]),
         ];
         assert!(matches!(
-            plan_to_peer(&c, &[RX_B]),
+            plan_to_peer(&c, &[RX_B], &[]),
             Err(SwitchError::NoPeerChannel { device }) if device == "MX Master 3S"
         ));
-        assert_eq!(plan_to_peer(&[], &[RX_B]), Err(SwitchError::NoDevices));
+        assert_eq!(plan_to_peer(&[], &[RX_B], &[]), Err(SwitchError::NoDevices));
     }
 
     #[test]
@@ -352,7 +412,7 @@ mod tests {
             channels_to("m", 0, &[Some(RX_B), Some(RX_A)]),
         ];
         assert_eq!(
-            plan_to_peer(&c, &[RX_B]),
+            plan_to_peer(&c, &[RX_B], &[]),
             Err(SwitchError::NoPeerChannel { device: "k".into() })
         );
     }
@@ -582,7 +642,7 @@ mod tests {
             channels_to("MX Keys S", 0, &[Some(RX_A), None, None]),
             channels_to("MX Master 3S", 0, &[Some(RX_A), Some(RX_B), None]),
         ];
-        let r = plan_to_peer(&c, &[RX_A, RX_B]);
+        let r = plan_to_peer(&c, &[RX_A, RX_B], &[]);
         assert!(r.is_err(), "partial hand-over planned: {r:?}");
     }
 
@@ -606,6 +666,6 @@ mod tests {
         // Peer list names a channel that is not paired: refuse.
         let mut c = channels_to("k", 0, &[Some(RX_A), Some(RX_B), None]);
         c.slots.as_mut().unwrap()[1].paired = false;
-        assert!(plan_to_peer(&[c], &[RX_B]).is_err());
+        assert!(plan_to_peer(&[c], &[RX_B], &[]).is_err());
     }
 }
