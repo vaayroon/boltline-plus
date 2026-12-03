@@ -11,11 +11,12 @@ Delivery: ask-on-risk. Test runner: `cargo test --workspace`.
 - Assumption: CLI shape to be proposed after the protocol research (e.g. `boltline pair`, `boltline unpair <device>`).
 
 ## Tasks
-- [ ] T1 (S4, S5) protocol research (clean-room notes) and design proposal — delegated research (mapping trigger: external sources)
-- [ ] T2 (S1, S5) read-only receiver info needed for pairing (free slots, unique ID, notification flags) — inline
+- [x] T1 (S4, S5) protocol research (clean-room notes) and design proposal — delegated research (mapping trigger: external sources) — commit f787c33
+- [x] T2 (S1, S5) read-only receiver info needed for pairing — no code needed: flags register 0x00 already reads `00 01 00` (wireless on); slots come from existing 0xB5 reads
 - [ ] T3 (S1, S2, S3) discovery + pairing in `hidpp` with unit tests from documented layouts; `boltline pair`; real test after confirmation — inline
 - [ ] T4 (S1, S2) unpair in `hidpp`; `boltline unpair`; real test after confirmation — inline
 
 ## Log
 - L1 (2026-12-03): User: "adelante con la nueva feature", accepting the proposal to start Bolt pairing with the read-only receiver side and design, and a confirmed real test on the free channel 3.
 - L2 (2026-12-03): Branch created from main 7614083 + v0.1.1 merge. T1 research delegated to a read-only worker (Solaar/logiops for protocol facts only, no code).
+- L3 (2026-12-03): T1 research returned (Solaar e7304c4, logiops d3a6685, facts only); notes written in own words to docs/protocolo.md (f787c33); downloaded sources deleted. Key risk: pairing is believed to replace the host on the device's currently selected channel. Design: `hidpp::pairing` (pure parsers for 0x53/0x4F/0x4D/0x4E/0x54 + request builders for 0xC0/0xC1, a session that collects one discovered device), `boltline pair` (discover, show devices, confirm before the pair write, show passkey instructions, wait for result, cancel on exit), `boltline unpair <device>` (confirmation). First hardware step: discovery only, cancelled before the pair write.
