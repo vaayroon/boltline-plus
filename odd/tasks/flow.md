@@ -12,7 +12,7 @@ Delivery: ask-on-risk. Test runner: `cargo test --workspace`.
 
 ## Tasks
 - [ ] T1 (S1, S3) network design proposal: transport, discovery, pairing and authentication, message set; user decision before code — inline (research may be delegated: external crates/docs)
-- [x] T2 (S1, S2, S3) pointer backend trait + Qtile backend over its JSON IPC socket (position, screen geometry, warp); `cfg(unix)`; read-only test on PC1 (X11) then PC2 (Wayland) — inline — commit COMMIT (PC1 X11 verified; PC2 Wayland pending)
+- [x] T2 (S1, S2, S3) pointer backend trait + Qtile backend over its JSON IPC socket (position, screen geometry, warp); `cfg(unix)`; read-only test on PC1 (X11) then PC2 (Wayland) — inline — commit 0e4e2cf (PC1 X11 verified; PC2 Wayland pending)
 - [ ] T3 (S3) daemon-to-daemon link per T1 (discovery, pairing, liveness, messages) with unit tests — inline
 - [ ] T4 (S3, S4) edge switching: edge detection, peer liveness check, Change Host through the existing safety plan, peer places the cursor; real test after confirmation — inline
 - [ ] T5 (S3) shared clipboard — inline, after T4
