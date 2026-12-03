@@ -8,6 +8,7 @@ pub mod config;
 pub mod link;
 pub mod message;
 pub mod peer;
+pub mod session;
 
 /// Error from the Flow link or its configuration.
 #[derive(Debug, thiserror::Error)]

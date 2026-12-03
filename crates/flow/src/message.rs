@@ -15,6 +15,11 @@ pub enum Message {
     Hello {
         version: u32,
         listen_port: u16,
+        /// Receivers of this computer (6-byte identities from the devices'
+        /// host descriptors, hex), so the peer can find the channel that
+        /// leads here.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        receivers: Vec<String>,
     },
     Ping,
     Pong,
@@ -30,6 +35,18 @@ pub enum Message {
     PairReveal {
         nonce: String,
     },
+    /// This computer's receivers changed (same content as in `Hello`).
+    Receivers {
+        receivers: Vec<String>,
+    },
+    /// The pointer is coming to the receiver of this message through the
+    /// edge facing the sender, at `position` along it (0..=10000).
+    Enter {
+        position: u16,
+    },
+    /// Answer to `Enter`: the pointer is placed, the sender may switch the
+    /// devices.
+    Entered,
 }
 
 impl Message {
@@ -51,6 +68,7 @@ mod tests {
         let hello = Message::Hello {
             version: PROTOCOL_VERSION,
             listen_port: 58710,
+            receivers: vec![],
         };
         assert_eq!(
             String::from_utf8(hello.encode()).unwrap(),
@@ -60,6 +78,21 @@ mod tests {
         assert_eq!(
             Message::decode(br#"{"type":"ping"}"#).unwrap(),
             Message::Ping
+        );
+        assert_eq!(
+            Message::decode(br#"{"type":"enter","position":5005}"#).unwrap(),
+            Message::Enter { position: 5005 }
+        );
+        assert_eq!(
+            Message::decode(
+                br#"{"type":"hello","version":1,"listen_port":1,"receivers":["1bea038854e8"]}"#
+            )
+            .unwrap(),
+            Message::Hello {
+                version: 1,
+                listen_port: 1,
+                receivers: vec!["1bea038854e8".into()]
+            }
         );
         assert!(matches!(
             Message::decode(br#"{"type":"teleport"}"#),

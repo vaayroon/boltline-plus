@@ -1,0 +1,540 @@
+//! The long-lived link between the two daemons.
+//!
+//! Both daemons listen; the one whose public key sorts first also dials
+//! when there is no link, so there is one connection. Each side pings every
+//! second and counts the peer as present while a message arrived in the last
+//! [`ALIVE`]. On top of that the daemons exchange their receivers (to find
+//! the Easy-Switch channel that leads to the peer) and the pointer entries
+//! (`Enter`, answered by `Entered` once the pointer is placed).
+
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::Error;
+use crate::link::{Keypair, LinkReader, LinkWriter, Role, handshake, hex, unhex, with_deadline};
+use crate::message::Message;
+use crate::peer::exchange_hello;
+
+/// Time between pings.
+pub const PING_EVERY: Duration = Duration::from_secs(1);
+/// The peer counts as present while a message arrived within this time.
+pub const ALIVE: Duration = Duration::from_secs(3);
+/// How long `enter` waits for the peer to place the pointer.
+pub const ENTER_TIMEOUT: Duration = Duration::from_millis(1000);
+/// Time between connection attempts of the dialing side.
+const DIAL_EVERY: Duration = Duration::from_secs(1);
+/// Connections still in their handshake at the same time.
+const MAX_HANDSHAKES: usize = 8;
+
+/// Identity of a receiver, from the devices' host descriptors.
+pub type ReceiverId = [u8; 6];
+
+/// Settings of a session.
+#[derive(Debug)]
+pub struct SessionConfig {
+    /// Port this daemon listens on, as told to the peer.
+    pub listen_port: u16,
+    /// Where the peer's daemon listens.
+    pub peer_address: SocketAddr,
+    /// Pinned public key of the peer.
+    pub peer_key: Vec<u8>,
+    pub keys: Keypair,
+    /// Longest time a connection may take to authenticate.
+    pub handshake_deadline: Duration,
+}
+
+/// What happened on the link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    Connected {
+        address: SocketAddr,
+    },
+    Disconnected {
+        reason: String,
+    },
+    /// The peer sends the pointer here: place it at `position` (0..=10000)
+    /// on the edge facing the peer, then call [`Session::entered`].
+    Enter {
+        position: u16,
+    },
+    /// The peer reported its receivers.
+    PeerReceivers(Vec<ReceiverId>),
+}
+
+/// Handle to a running session; dropping it does not stop it, call
+/// [`Session::stop`].
+#[derive(Clone)]
+pub struct Session {
+    shared: Arc<Shared>,
+}
+
+struct Current {
+    generation: u64,
+    writer: LinkWriter,
+}
+
+struct Shared {
+    config: SessionConfig,
+    /// Taken by `stop` so the port is released at once.
+    listener: Mutex<Option<TcpListener>>,
+    events: Mutex<Sender<Event>>,
+    current: Mutex<Option<Current>>,
+    generation: AtomicU64,
+    last_seen: Mutex<Instant>,
+    own_receivers: Mutex<Vec<ReceiverId>>,
+    peer_receivers: Mutex<Vec<ReceiverId>>,
+    entered: Mutex<Option<Sender<()>>>,
+    handshakes: AtomicUsize,
+    stopped: AtomicBool,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn encode_receivers(list: &[ReceiverId]) -> Vec<String> {
+    list.iter().map(|r| hex(r)).collect()
+}
+
+fn decode_receivers(list: &[String]) -> Vec<ReceiverId> {
+    list.iter()
+        .filter_map(|s| unhex(s)?.try_into().ok())
+        .collect()
+}
+
+impl Session {
+    /// Starts listening, dialing (when this side dials) and pinging.
+    pub fn start(
+        listener: TcpListener,
+        config: SessionConfig,
+        own_receivers: Vec<ReceiverId>,
+    ) -> Result<(Session, Receiver<Event>), Error> {
+        listener.set_nonblocking(true)?;
+        let (tx, rx) = mpsc::channel();
+        let shared = Arc::new(Shared {
+            config,
+            listener: Mutex::new(Some(listener)),
+            events: Mutex::new(tx),
+            current: Mutex::new(None),
+            generation: AtomicU64::new(0),
+            last_seen: Mutex::new(Instant::now()),
+            own_receivers: Mutex::new(own_receivers),
+            peer_receivers: Mutex::new(Vec::new()),
+            entered: Mutex::new(None),
+            handshakes: AtomicUsize::new(0),
+            stopped: AtomicBool::new(false),
+        });
+        let s = Arc::clone(&shared);
+        thread::spawn(move || accept_loop(&s));
+        if shared.config.keys.public < shared.config.peer_key {
+            let s = Arc::clone(&shared);
+            thread::spawn(move || dial_loop(&s));
+        }
+        let s = Arc::clone(&shared);
+        thread::spawn(move || ping_loop(&s));
+        Ok((Session { shared }, rx))
+    }
+
+    /// True while the link is up and the peer answered recently.
+    pub fn is_connected(&self) -> bool {
+        lock(&self.shared.current).is_some() && lock(&self.shared.last_seen).elapsed() < ALIVE
+    }
+
+    /// Receivers the peer reported as its own.
+    pub fn peer_receivers(&self) -> Vec<ReceiverId> {
+        lock(&self.shared.peer_receivers).clone()
+    }
+
+    /// Updates this computer's receivers and tells the peer.
+    pub fn set_own_receivers(&self, receivers: Vec<ReceiverId>) {
+        let message = Message::Receivers {
+            receivers: encode_receivers(&receivers),
+        };
+        *lock(&self.shared.own_receivers) = receivers;
+        let _ = self.shared.send(&message);
+    }
+
+    /// Asks the peer to place the pointer at `position` on its edge facing
+    /// this computer, and waits until it did (or [`ENTER_TIMEOUT`]).
+    pub fn enter(&self, position: u16) -> Result<(), Error> {
+        if !self.is_connected() {
+            return Err(Error::Protocol(
+                "the other computer is not connected".into(),
+            ));
+        }
+        let (tx, rx) = mpsc::channel();
+        *lock(&self.shared.entered) = Some(tx);
+        self.shared.send(&Message::Enter { position })?;
+        let answer = rx.recv_timeout(ENTER_TIMEOUT);
+        *lock(&self.shared.entered) = None;
+        answer.map_err(|_| Error::Protocol("the other computer did not place the pointer".into()))
+    }
+
+    /// Tells the peer the pointer is placed (answer to [`Event::Enter`]).
+    pub fn entered(&self) -> Result<(), Error> {
+        self.shared.send(&Message::Entered)
+    }
+
+    /// Stops all threads and closes the link.
+    pub fn stop(&self) {
+        self.shared.stopped.store(true, Ordering::SeqCst);
+        lock(&self.shared.listener).take();
+        if let Some(c) = lock(&self.shared.current).take() {
+            c.writer.close();
+        }
+    }
+}
+
+impl Shared {
+    fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+
+    fn event(&self, event: Event) {
+        let _ = lock(&self.events).send(event);
+    }
+
+    fn send(&self, message: &Message) -> Result<(), Error> {
+        let writer = lock(&self.current)
+            .as_ref()
+            .map(|c| c.writer.clone())
+            .ok_or_else(|| Error::Protocol("the other computer is not connected".into()))?;
+        writer.send(message)
+    }
+
+    fn connected(&self) -> bool {
+        lock(&self.current).is_some()
+    }
+
+    /// Authenticates `stream`, says hello and makes it the current link.
+    fn establish(self: &Arc<Self>, stream: TcpStream, role: Role) -> Result<(), Error> {
+        let cfg = &self.config;
+        stream.set_nodelay(true)?;
+        stream.set_read_timeout(Some(cfg.handshake_deadline))?;
+        stream.set_write_timeout(Some(cfg.handshake_deadline))?;
+        let guard = stream.try_clone()?;
+        let own = encode_receivers(&lock(&self.own_receivers));
+        let (link, hello) = with_deadline(&guard, cfg.handshake_deadline, || {
+            let mut link = handshake(stream, role, &cfg.keys, Some(&cfg.peer_key))?;
+            let hello = exchange_hello(&mut link, cfg.listen_port, own)?;
+            Ok((link, hello))
+        })?;
+        let address = link.stream().peer_addr()?;
+        link.stream().set_read_timeout(Some(ALIVE))?;
+        let (reader, writer) = link.split()?;
+        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let peer = decode_receivers(&hello.receivers);
+        *lock(&self.peer_receivers) = peer.clone();
+        *lock(&self.last_seen) = Instant::now();
+        let old = lock(&self.current).replace(Current { generation, writer });
+        if let Some(old) = old {
+            old.writer.close();
+        }
+        if self.stopped() {
+            self.drop_link(generation, "stopped".into());
+            return Ok(());
+        }
+        self.event(Event::Connected { address });
+        if !peer.is_empty() {
+            self.event(Event::PeerReceivers(peer));
+        }
+        let s = Arc::clone(self);
+        thread::spawn(move || read_loop(&s, reader, generation));
+        Ok(())
+    }
+
+    /// Forgets the link of `generation` if it is still the current one.
+    fn drop_link(&self, generation: u64, reason: String) {
+        let mut current = lock(&self.current);
+        if current.as_ref().is_some_and(|c| c.generation == generation) {
+            if let Some(c) = current.take() {
+                c.writer.close();
+            }
+            drop(current);
+            self.event(Event::Disconnected { reason });
+        }
+    }
+}
+
+fn accept_loop(shared: &Arc<Shared>) {
+    while !shared.stopped() {
+        let accepted = match lock(&shared.listener).as_ref() {
+            Some(l) => l.accept(),
+            None => return,
+        };
+        match accepted {
+            Ok((stream, from)) => {
+                if shared.handshakes.fetch_add(1, Ordering::SeqCst) >= MAX_HANDSHAKES {
+                    shared.handshakes.fetch_sub(1, Ordering::SeqCst);
+                    tracing::debug!(%from, "too many pending connections, dropping one");
+                    continue;
+                }
+                let s = Arc::clone(shared);
+                thread::spawn(move || {
+                    let _ = stream.set_nonblocking(false);
+                    if let Err(e) = s.establish(stream, Role::Responder) {
+                        tracing::debug!(%from, error = %e, "incoming connection refused");
+                    }
+                    s.handshakes.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot accept a connection");
+                thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
+}
+
+fn dial_loop(shared: &Arc<Shared>) {
+    while !shared.stopped() {
+        if !shared.connected() {
+            let cfg = &shared.config;
+            let result = TcpStream::connect_timeout(&cfg.peer_address, cfg.handshake_deadline)
+                .map_err(Error::from)
+                .and_then(|stream| shared.establish(stream, Role::Initiator));
+            if let Err(e) = result {
+                tracing::debug!(error = %e, "cannot reach the other computer");
+            }
+        }
+        thread::sleep(DIAL_EVERY);
+    }
+}
+
+fn ping_loop(shared: &Arc<Shared>) {
+    while !shared.stopped() {
+        thread::sleep(PING_EVERY);
+        if shared.connected() {
+            let _ = shared.send(&Message::Ping);
+        }
+    }
+}
+
+fn read_loop(shared: &Arc<Shared>, mut reader: LinkReader, generation: u64) {
+    loop {
+        let message = match reader.recv() {
+            Ok(m) => m,
+            Err(e) => {
+                let reason = match &e {
+                    Error::Io(io)
+                        if matches!(
+                            io.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        "the other computer stopped answering".to_owned()
+                    }
+                    other => other.to_string(),
+                };
+                shared.drop_link(generation, reason);
+                return;
+            }
+        };
+        *lock(&shared.last_seen) = Instant::now();
+        match message {
+            Message::Ping => {
+                let _ = shared.send(&Message::Pong);
+            }
+            Message::Pong => {}
+            Message::Enter { position } => shared.event(Event::Enter { position }),
+            Message::Entered => {
+                if let Some(tx) = lock(&shared.entered).take() {
+                    let _ = tx.send(());
+                }
+            }
+            Message::Receivers { receivers } => {
+                let list = decode_receivers(&receivers);
+                *lock(&shared.peer_receivers) = list.clone();
+                shared.event(Event::PeerReceivers(list));
+            }
+            other => tracing::debug!(?other, "ignoring message"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::link::generate_keypair;
+
+    const A_RX: ReceiverId = [0x1b, 0xea, 0x03, 0x88, 0x54, 0xe8];
+    const B_RX: ReceiverId = [0xb9, 0x4e, 0xe2, 0x97, 0x0c, 0xc3];
+
+    struct Pair {
+        a: (Session, Receiver<Event>),
+        b: (Session, Receiver<Event>),
+    }
+
+    fn config(
+        listener: &TcpListener,
+        peer: SocketAddr,
+        keys: Keypair,
+        peer_key: Vec<u8>,
+    ) -> SessionConfig {
+        let listen_port = listener.local_addr().unwrap().port();
+        SessionConfig {
+            listen_port,
+            peer_address: peer,
+            peer_key,
+            keys,
+            handshake_deadline: Duration::from_millis(500),
+        }
+    }
+
+    fn start(
+        listener: TcpListener,
+        peer: SocketAddr,
+        keys: Keypair,
+        peer_key: Vec<u8>,
+        receivers: Vec<ReceiverId>,
+    ) -> Result<(Session, Receiver<Event>), Error> {
+        let c = config(&listener, peer, keys, peer_key);
+        Session::start(listener, c, receivers)
+    }
+
+    fn start_pair(a_rx: Vec<ReceiverId>, b_rx: Vec<ReceiverId>) -> Pair {
+        let (ka, kb) = (generate_keypair().unwrap(), generate_keypair().unwrap());
+        let (la, lb) = (
+            TcpListener::bind("127.0.0.1:0").unwrap(),
+            TcpListener::bind("127.0.0.1:0").unwrap(),
+        );
+        let (aa, ab) = (la.local_addr().unwrap(), lb.local_addr().unwrap());
+        let a = start(la, ab, ka.clone(), kb.public.clone(), a_rx).unwrap();
+        let b = start(lb, aa, kb, ka.public, b_rx).unwrap();
+        Pair { a, b }
+    }
+
+    /// Next event that is not `PeerReceivers`, within 5 s.
+    fn next(rx: &Receiver<Event>) -> Event {
+        loop {
+            match rx.recv_timeout(Duration::from_secs(5)).expect("event") {
+                Event::PeerReceivers(_) => continue,
+                e => return e,
+            }
+        }
+    }
+
+    #[test]
+    fn sessions_connect_and_exchange_receivers() {
+        let p = start_pair(vec![A_RX], vec![B_RX]);
+        assert!(matches!(next(&p.a.1), Event::Connected { .. }));
+        assert!(matches!(next(&p.b.1), Event::Connected { .. }));
+        assert!(p.a.0.is_connected() && p.b.0.is_connected());
+        assert_eq!(p.a.0.peer_receivers(), vec![B_RX]);
+        assert_eq!(p.b.0.peer_receivers(), vec![A_RX]);
+
+        p.a.0.set_own_receivers(vec![A_RX, [1; 6]]);
+        let got = loop {
+            match p.b.1.recv_timeout(Duration::from_secs(5)).unwrap() {
+                Event::PeerReceivers(r) if r.len() == 2 => break r,
+                _ => continue,
+            }
+        };
+        assert_eq!(got, vec![A_RX, [1; 6]]);
+        p.a.0.stop();
+        p.b.0.stop();
+    }
+
+    #[test]
+    fn enter_waits_until_the_peer_placed_the_pointer() {
+        let p = start_pair(vec![], vec![]);
+        next(&p.a.1);
+        next(&p.b.1);
+        let b = p.b.0.clone();
+        let placer = thread::spawn(move || {
+            let e = next(&p.b.1);
+            b.entered().unwrap();
+            e
+        });
+        p.a.0.enter(5005).unwrap();
+        assert_eq!(placer.join().unwrap(), Event::Enter { position: 5005 });
+        p.a.0.stop();
+        p.b.0.stop();
+    }
+
+    #[test]
+    fn enter_fails_without_an_answer_or_without_a_link() {
+        let p = start_pair(vec![], vec![]);
+        next(&p.a.1);
+        next(&p.b.1);
+        let start = Instant::now();
+        assert!(p.a.0.enter(1).is_err());
+        assert!(start.elapsed() >= ENTER_TIMEOUT);
+        p.b.0.stop();
+        assert!(matches!(next(&p.a.1), Event::Disconnected { .. }));
+        assert!(!p.a.0.is_connected());
+        let start = Instant::now();
+        assert!(p.a.0.enter(1).is_err());
+        assert!(start.elapsed() < Duration::from_millis(100));
+        p.a.0.stop();
+    }
+
+    #[test]
+    fn link_comes_back_after_the_peer_restarts() {
+        let (ka, kb) = (generate_keypair().unwrap(), generate_keypair().unwrap());
+        let (la, lb) = (
+            TcpListener::bind("127.0.0.1:0").unwrap(),
+            TcpListener::bind("127.0.0.1:0").unwrap(),
+        );
+        let (aa, ab) = (la.local_addr().unwrap(), lb.local_addr().unwrap());
+        let (a, arx) = start(la, ab, ka.clone(), kb.public.clone(), vec![]).unwrap();
+        let (b, brx) = start(lb, aa, kb.clone(), ka.public.clone(), vec![]).unwrap();
+        next(&arx);
+        next(&brx);
+        b.stop();
+        drop((b, brx));
+        assert!(matches!(next(&arx), Event::Disconnected { .. }));
+        // Restart the peer on the same port.
+        thread::sleep(Duration::from_millis(100));
+        let lb = TcpListener::bind(ab).unwrap();
+        let (b, brx) = start(lb, aa, kb, ka.public, vec![]).unwrap();
+        assert!(matches!(next(&arx), Event::Connected { .. }));
+        assert!(matches!(next(&brx), Event::Connected { .. }));
+        a.stop();
+        b.stop();
+    }
+
+    #[test]
+    fn strangers_and_slow_connections_do_not_block_the_peer() {
+        let (ka, kb, stranger) = (
+            generate_keypair().unwrap(),
+            generate_keypair().unwrap(),
+            generate_keypair().unwrap(),
+        );
+        // `b` only listens (its key sorts last), so `a` must dial.
+        let (ka, kb) = if ka.public < kb.public {
+            (ka, kb)
+        } else {
+            (kb, ka)
+        };
+        let lb = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ab = lb.local_addr().unwrap();
+        let unused = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let (b, brx) = start(lb, unused, kb.clone(), ka.public.clone(), vec![]).unwrap();
+
+        // A slow connection that never finishes its handshake.
+        let mut slow = TcpStream::connect(ab).unwrap();
+        use std::io::Write;
+        slow.write_all(&[0x00, 0x20]).unwrap();
+        // A stranger with another key.
+        let s = TcpStream::connect(ab).unwrap();
+        let _ = handshake(s, Role::Initiator, &stranger, Some(&kb.public));
+
+        let la = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (a, arx) = start(la, ab, ka, kb.public, vec![]).unwrap();
+        assert!(matches!(next(&arx), Event::Connected { .. }));
+        assert!(matches!(next(&brx), Event::Connected { .. }));
+        a.stop();
+        b.stop();
+    }
+}

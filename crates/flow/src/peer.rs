@@ -4,7 +4,7 @@ use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 use crate::Error;
-use crate::link::{Keypair, Link, Role, handshake, pairing_exchange};
+use crate::link::{Keypair, Link, Role, handshake, pairing_exchange, with_deadline};
 use crate::message::{Message, PROTOCOL_VERSION};
 
 /// How long to wait for the other computer before giving up.
@@ -50,18 +50,33 @@ fn prepare(stream: &TcpStream) -> Result<(), Error> {
     Ok(())
 }
 
-/// Both sides send `Hello` and read the other's; returns the peer's
-/// listen port.
-fn exchange_hello(link: &mut Link<TcpStream>, listen_port: u16) -> Result<u16, Error> {
+/// What the other side said in its `Hello`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Hello {
+    pub listen_port: u16,
+    pub receivers: Vec<String>,
+}
+
+/// Both sides send `Hello` and read the other's.
+pub(crate) fn exchange_hello(
+    link: &mut Link<TcpStream>,
+    listen_port: u16,
+    receivers: Vec<String>,
+) -> Result<Hello, Error> {
     link.send(&Message::Hello {
         version: PROTOCOL_VERSION,
         listen_port,
+        receivers,
     })?;
     match link.recv()? {
         Message::Hello {
             version,
             listen_port,
-        } if version == PROTOCOL_VERSION => Ok(listen_port),
+            receivers,
+        } if version == PROTOCOL_VERSION => Ok(Hello {
+            listen_port,
+            receivers,
+        }),
         Message::Hello { version, .. } => Err(Error::Protocol(format!(
             "the other computer speaks version {version}, this one {PROTOCOL_VERSION}"
         ))),
@@ -71,7 +86,7 @@ fn exchange_hello(link: &mut Link<TcpStream>, listen_port: u16) -> Result<u16, E
 
 fn pairing(mut link: Link<TcpStream>, role: Role, listen_port: u16) -> Result<Pairing, Error> {
     let code = pairing_exchange(&mut link, role)?;
-    let peer_port = exchange_hello(&mut link, listen_port)?;
+    let peer_port = exchange_hello(&mut link, listen_port, vec![])?.listen_port;
     let mut address = link.stream().peer_addr()?;
     address.set_port(peer_port);
     Ok(Pairing {
@@ -121,8 +136,12 @@ pub fn serve_one(
     listen_port: u16,
 ) -> Result<(), Error> {
     prepare(&stream)?;
-    let mut link = handshake(stream, Role::Responder, keys, Some(pinned))?;
-    exchange_hello(&mut link, listen_port)?;
+    let guard = stream.try_clone()?;
+    let mut link = with_deadline(&guard, TIMEOUT, || {
+        let mut link = handshake(stream, Role::Responder, keys, Some(pinned))?;
+        exchange_hello(&mut link, listen_port, vec![])?;
+        Ok(link)
+    })?;
     loop {
         match link.recv() {
             Ok(Message::Ping) => link.send(&Message::Pong)?,
@@ -154,7 +173,7 @@ pub fn ping(
     let stream = TcpStream::connect_timeout(&address, TIMEOUT)?;
     prepare(&stream)?;
     let mut link = handshake(stream, Role::Initiator, keys, Some(pinned))?;
-    exchange_hello(&mut link, listen_port)?;
+    exchange_hello(&mut link, listen_port, vec![])?;
     let start = Instant::now();
     link.send(&Message::Ping)?;
     match link.recv()? {
@@ -229,6 +248,7 @@ mod tests {
         link.send(&Message::Hello {
             version: PROTOCOL_VERSION + 1,
             listen_port: 2222,
+            receivers: vec![],
         })
         .unwrap();
         let result = server.join().unwrap();
@@ -236,6 +256,33 @@ mod tests {
             matches!(&result, Err(Error::Protocol(m)) if m.contains("version")),
             "{result:?}"
         );
+    }
+
+    /// A stranger trickling bytes cannot hold `serve_one` past the
+    /// handshake deadline (verifier probe from T3).
+    #[test]
+    fn serve_one_is_bounded_in_time_against_a_slow_stranger() {
+        let b = generate_keypair().unwrap();
+        let pinned = generate_keypair().unwrap().public;
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let start = Instant::now();
+            let r = serve_one(l.accept().unwrap().0, &b, &pinned, 1);
+            (start.elapsed(), r)
+        });
+        let mut s = TcpStream::connect(addr).unwrap();
+        use std::io::Write;
+        s.write_all(&[0x00, 0x20]).unwrap();
+        for _ in 0..4 {
+            thread::sleep(Duration::from_secs(2));
+            if s.write_all(&[0]).is_err() {
+                break;
+            }
+        }
+        let (took, r) = server.join().unwrap();
+        assert!(r.is_err());
+        assert!(took < TIMEOUT + Duration::from_secs(1), "held for {took:?}");
     }
 
     #[test]

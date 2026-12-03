@@ -8,6 +8,9 @@
 //! cannot steer the two codes to match.
 
 use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use blake2::{Blake2s256, Digest};
 
@@ -144,6 +147,90 @@ impl<S: Read + Write> Link<S> {
     pub fn stream(&self) -> &S {
         &self.stream
     }
+}
+
+impl Link<TcpStream> {
+    /// Splits the link so one thread can receive while others send.
+    pub fn split(self) -> Result<(LinkReader, LinkWriter), Error> {
+        let transport = Arc::new(Mutex::new(self.transport));
+        let reader = LinkReader {
+            stream: self.stream.try_clone()?,
+            transport: Arc::clone(&transport),
+        };
+        let writer = LinkWriter {
+            stream: Arc::new(Mutex::new(self.stream)),
+            transport,
+        };
+        Ok((reader, writer))
+    }
+}
+
+/// Receiving half of a split link.
+pub struct LinkReader {
+    stream: TcpStream,
+    transport: Arc<Mutex<snow::TransportState>>,
+}
+
+impl LinkReader {
+    /// Receives and decrypts one message.
+    pub fn recv(&mut self) -> Result<Message, Error> {
+        let frame = read_frame(&mut self.stream)?;
+        let mut payload = vec![0u8; MAX_FRAME];
+        let n = lock(&self.transport).read_message(&frame, &mut payload)?;
+        Message::decode(&payload[..n])
+    }
+
+    pub fn stream(&self) -> &TcpStream {
+        &self.stream
+    }
+}
+
+/// Sending half of a split link; clones share the connection.
+#[derive(Clone)]
+pub struct LinkWriter {
+    stream: Arc<Mutex<TcpStream>>,
+    transport: Arc<Mutex<snow::TransportState>>,
+}
+
+impl LinkWriter {
+    /// Encrypts and sends one message.
+    pub fn send(&self, message: &Message) -> Result<(), Error> {
+        // The stream lock keeps encryption order equal to sending order.
+        let mut stream = lock(&self.stream);
+        let mut buf = vec![0u8; MAX_FRAME];
+        let n = lock(&self.transport).write_message(&message.encode(), &mut buf)?;
+        write_frame(&mut *stream, &buf[..n])
+    }
+
+    /// Closes the connection in both directions (the reader gets an error).
+    pub fn close(&self) {
+        let _ = lock(&self.stream).shutdown(std::net::Shutdown::Both);
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Runs `f` on `stream`, closing the connection if it takes longer than
+/// `deadline`, so a slow peer cannot hold it (each read has its own timeout,
+/// but a peer sending one byte at a time would reset it forever).
+pub fn with_deadline<R>(
+    stream: &TcpStream,
+    deadline: Duration,
+    f: impl FnOnce() -> Result<R, Error>,
+) -> Result<R, Error> {
+    let guard = stream.try_clone()?;
+    let (done, wait) = std::sync::mpsc::channel::<()>();
+    let watchdog = std::thread::spawn(move || {
+        if wait.recv_timeout(deadline).is_err() {
+            let _ = guard.shutdown(std::net::Shutdown::Both);
+        }
+    });
+    let result = f();
+    let _ = done.send(());
+    let _ = watchdog.join();
+    result
 }
 
 /// Size of the random values exchanged during pairing.
@@ -357,6 +444,7 @@ mod tests {
         let hello = Message::Hello {
             version: 1,
             listen_port: 58710,
+            receivers: vec![],
         };
         ia.send(&hello).unwrap();
         assert_eq!(ib.recv().unwrap(), hello);
