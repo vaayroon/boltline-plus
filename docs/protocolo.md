@@ -261,3 +261,33 @@ and sent it `setCurrentHost(1)`. Both devices disconnected from receiver A
 and worked on host B. The mouse did **not** emit a Change Host event after
 the software switch, so there is no echo between devices. Pressing
 Easy-Switch 1 on both devices brought them back.
+
+## MX Master 3S Easy-Switch button
+
+Passive capture on receiver A (2026-12-03) while the user pressed the
+mouse's single Easy-Switch button, which cycles channels 1 -> 2 -> 3 -> 1:
+
+- Leaving: **no** Change Host event and no connection notification from the
+  mouse (slot 3). The keyboard (Change Host v2) sends the event; the mouse
+  (Change Host v1, also at index `0x0a`) does not.
+- Coming back: only `11 03 04 00 01 01 01` (`0x1d4b` Wireless Device Status)
+  and `11 03 08 00 5f 08` (Unified Battery, 95 %).
+
+Reprogrammable Controls v4 (`0x1b04`, index 9) lists 8 controls; flags as
+read with `getCidInfo`:
+
+| CID | Flags | Divertable |
+|---|---|---|
+| `0x0050`, `0x0051` | `0x01` | no |
+| `0x0052`, `0x0053`, `0x0056`, `0x00c3`, `0x00c4` | `0x31` | yes |
+| `0x00d7` | `0xa0` (virtual) | yes |
+
+The Easy-Switch button does not appear as a physical control, so it cannot
+be diverted to software. Consequence: `boltline daemon` follows the
+keyboard's Easy-Switch keys, but cannot react to the mouse button on the
+host the mouse leaves.
+
+Possible solution, not implemented: the daemon on the destination host
+sees the mouse arrive (`0x1d4b` event) and tells the daemon on the origin
+host over the network to move the keyboard. Needs host discovery and
+authenticated messages.
