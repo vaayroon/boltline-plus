@@ -508,3 +508,6 @@ Qtile 0.37.1, read from its sources (`libqtile/ipc.py`,
   gives `"x11"` (or `"wayland"`), `self.core.warp_pointer(x, y)` moves the
   pointer. Both backends implement these two core methods.
 - A position query takes about 0.5 ms (median of 200, p95 0.9 ms).
+- Verified with `boltline desktop` on PC1 (Qtile on X11, 3 screens) and PC2
+  (Qtile on Wayland: `qtile (wayland)`, screens 1920x1080 at x = 1920 and
+  0).
