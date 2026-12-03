@@ -292,7 +292,7 @@ sees the mouse arrive (`0x1d4b` event) and tells the daemon on the origin
 host over the network to move the keyboard. Needs host discovery and
 authenticated messages.
 
-## Bolt pairing (from public sources; discovery and mouse pairing verified on hardware)
+## Bolt pairing (from public sources; discovery, mouse pairing and unpairing verified on hardware)
 
 Protocol facts collected from the behaviour of Solaar (commit `e7304c4`) and
 logiops (commit `d3a6685`), both GPL, read for protocol facts only. Nothing
@@ -406,8 +406,19 @@ Entering the passkey:
 ### Unpairing
 
 Long write register `0xC1` with byte 4 `03` and byte 5 = slot. Only that
-slot is removed. The notification that follows is not confirmed (possibly
-`0x40` from that slot).
+slot is removed.
+
+Real capture (receiver A, removing the duplicate mouse entry in slot 2;
+the mouse stayed connected through slot 3):
+
+```
+-> 11 FF 82 C1 03 02 00..        unpair slot 2
+<- 10 02 40 02 00 00 00          slot 2: device disconnection, byte 3 02 (unpaired)
+<- 10 FF 82 C1 00 00 00          write ack
+```
+
+The notification `0x40` comes from the removed slot, before the write ack.
+Afterwards `boltline list` showed only slots 1 and 3.
 
 ### Open questions
 
