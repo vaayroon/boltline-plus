@@ -443,7 +443,15 @@ the mouse stayed connected through slot 3):
 ```
 
 The notification `0x40` comes from the removed slot, before the write ack.
-Afterwards `boltline list` showed only slots 1 and 3.
+Afterwards `boltline list` showed only slots 1 and 3. Unpairing the
+keyboard's duplicate slot 2 gave the same frames.
+
+**Unpairing does not clear the device side.** After pairing on channel 3
+and unpairing that slot, both devices still report channel 3 as having a
+paired host (Hosts Info `0x1815`), although no receiver answers there:
+`boltline switch 3 --dry-run` now accepts channel 3 for the keyboard and
+the mouse, while before the test it refused it for the keyboard. Our
+"paired host" check therefore cannot tell a stale channel from a live one.
 
 ### Open questions
 

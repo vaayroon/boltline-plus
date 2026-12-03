@@ -50,6 +50,9 @@ Protocol notes: `docs/protocolo.md`.
 - Pairing a device the receiver already knows adds a second entry instead
   of replacing the first; `boltline unpair` removes the one you no longer
   use.
+- After `boltline unpair`, the device still believes the channel it was
+  paired on has a host, so `boltline switch` and `boltline daemon` accept
+  that channel even though nothing answers there.
 
 ## License
 
