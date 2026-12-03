@@ -47,6 +47,12 @@ pub enum SwitchError {
          so it does not lead to another computer; refusing to switch"
     )]
     SameReceiver { device: String, channel: u8 },
+    #[error("no channel of {device} leads to the paired computer; refusing to switch")]
+    NoPeerChannel { device: String },
+    #[error(
+        "several channels of {device} may lead to the paired computer ({channels:?}); refusing to switch"
+    )]
+    AmbiguousPeerChannel { device: String, channels: Vec<u8> },
 }
 
 /// Validates switching every candidate to `channel` (1-based, as printed on
@@ -109,6 +115,69 @@ pub fn plan<'a>(
     Ok(moves)
 }
 
+/// Receiver the device is using now, from its current channel's descriptor.
+pub fn current_receiver(candidate: &SwitchCandidate<'_>) -> Option<[u8; 6]> {
+    candidate
+        .slots
+        .as_ref()?
+        .iter()
+        .find(|s| s.host == candidate.host.current)
+        .and_then(|s| s.receiver)
+}
+
+/// The channel (1-based) of `candidate` that leads to the paired computer.
+///
+/// With `peer_receivers` (receivers the peer reported as its own), it is the
+/// only paired channel with one of them. Without them, it is the only paired
+/// channel whose receiver is known and differs from the current one. No
+/// match or several matches refuse.
+pub fn peer_channel(
+    candidate: &SwitchCandidate<'_>,
+    peer_receivers: &[[u8; 6]],
+) -> Result<u8, SwitchError> {
+    let none = || SwitchError::NoPeerChannel {
+        device: candidate.name.to_owned(),
+    };
+    let slots = candidate.slots.as_ref().ok_or_else(none)?;
+    let current = current_receiver(candidate);
+    let matches: Vec<u8> = slots
+        .iter()
+        .filter(|s| s.paired)
+        .filter(|s| match s.receiver {
+            None => false,
+            Some(r) if !peer_receivers.is_empty() => peer_receivers.contains(&r),
+            Some(r) => current.is_some_and(|c| c != r),
+        })
+        .map(|s| s.host + 1)
+        .collect();
+    match matches.as_slice() {
+        [] => Err(none()),
+        [one] => Ok(*one),
+        _ => Err(SwitchError::AmbiguousPeerChannel {
+            device: candidate.name.to_owned(),
+            channels: matches,
+        }),
+    }
+}
+
+/// Validates moving every candidate to its own channel towards the paired
+/// computer (see [`peer_channel`]), with the same checks as [`plan`].
+/// Fails if any device cannot switch: then nothing must be switched.
+pub fn plan_to_peer<'a>(
+    candidates: &[SwitchCandidate<'a>],
+    peer_receivers: &[[u8; 6]],
+) -> Result<Vec<Move<'a>>, SwitchError> {
+    if candidates.is_empty() {
+        return Err(SwitchError::NoDevices);
+    }
+    let mut moves = Vec::new();
+    for c in candidates {
+        let channel = peer_channel(c, peer_receivers)?;
+        moves.extend(plan(std::slice::from_ref(c), channel)?);
+    }
+    Ok(moves)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -126,6 +195,149 @@ mod tests {
                 })
                 .collect(),
         )
+    }
+
+    const RX_A: [u8; 6] = [0x1b, 0xea, 0x03, 0x88, 0x54, 0xe8];
+    const RX_B: [u8; 6] = [0xb9, 0x4e, 0xe2, 0x97, 0x0c, 0xc3];
+    const RX_C: [u8; 6] = [1, 2, 3, 4, 5, 6];
+
+    /// Channels with their receiver (`None` = not paired).
+    fn channels_to<'a>(
+        name: &'a str,
+        current: u8,
+        receivers: &[Option<[u8; 6]>],
+    ) -> SwitchCandidate<'a> {
+        SwitchCandidate {
+            name,
+            host: HostInfo {
+                count: receivers.len() as u8,
+                current,
+            },
+            slots: Some(
+                receivers
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| HostSlot {
+                        host: i as u8,
+                        paired: r.is_some(),
+                        bus: 5,
+                        receiver: *r,
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
+    #[test]
+    fn current_receiver_comes_from_the_current_channel() {
+        assert_eq!(
+            current_receiver(&channels_to("k", 1, &[Some(RX_A), Some(RX_B), None])),
+            Some(RX_B)
+        );
+        assert_eq!(current_receiver(&candidate("k", 0, &[true, true])), None);
+    }
+
+    #[test]
+    fn peer_channel_is_the_one_paired_with_a_receiver_of_the_peer() {
+        let c = channels_to("k", 0, &[Some(RX_A), Some(RX_C), Some(RX_B)]);
+        assert_eq!(peer_channel(&c, &[RX_B]), Ok(3));
+        assert_eq!(
+            peer_channel(&c, &[[9; 6]]),
+            Err(SwitchError::NoPeerChannel { device: "k".into() })
+        );
+    }
+
+    #[test]
+    fn without_peer_receivers_the_only_other_receiver_is_used() {
+        assert_eq!(
+            peer_channel(&channels_to("k", 0, &[Some(RX_A), Some(RX_B), None]), &[]),
+            Ok(2)
+        );
+        // A stale channel of the current receiver is not another computer.
+        assert_eq!(
+            peer_channel(
+                &channels_to("k", 0, &[Some(RX_A), Some(RX_B), Some(RX_A)]),
+                &[]
+            ),
+            Ok(2)
+        );
+        assert_eq!(
+            peer_channel(
+                &channels_to("k", 0, &[Some(RX_A), Some(RX_B), Some(RX_C)]),
+                &[]
+            ),
+            Err(SwitchError::AmbiguousPeerChannel {
+                device: "k".into(),
+                channels: vec![2, 3]
+            })
+        );
+        assert_eq!(
+            peer_channel(&channels_to("k", 0, &[Some(RX_A), None, None]), &[]),
+            Err(SwitchError::NoPeerChannel { device: "k".into() })
+        );
+        // Without receiver identities nothing can be told apart.
+        assert_eq!(
+            peer_channel(&candidate("k", 0, &[true, true, false]), &[]),
+            Err(SwitchError::NoPeerChannel { device: "k".into() })
+        );
+    }
+
+    #[test]
+    fn peer_channel_needs_the_pairing_state() {
+        let c = SwitchCandidate {
+            name: "k",
+            host: HostInfo {
+                count: 3,
+                current: 0,
+            },
+            slots: None,
+        };
+        assert!(matches!(
+            peer_channel(&c, &[RX_B]),
+            Err(SwitchError::NoPeerChannel { .. })
+        ));
+    }
+
+    #[test]
+    fn plan_to_peer_moves_each_device_to_its_own_channel() {
+        let c = [
+            channels_to("MX Keys S", 0, &[Some(RX_A), Some(RX_B), None]),
+            channels_to("MX Master 3S", 0, &[Some(RX_A), None, Some(RX_B)]),
+        ];
+        assert_eq!(
+            plan_to_peer(&c, &[RX_B]).unwrap(),
+            vec![
+                Move {
+                    name: "MX Keys S",
+                    from: 0,
+                    to: 1
+                },
+                Move {
+                    name: "MX Master 3S",
+                    from: 0,
+                    to: 2
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn plan_to_peer_refuses_everything_if_one_device_cannot_go() {
+        let c = [
+            channels_to("MX Keys S", 0, &[Some(RX_A), Some(RX_B), None]),
+            channels_to("MX Master 3S", 0, &[Some(RX_A), None, None]),
+        ];
+        assert!(matches!(
+            plan_to_peer(&c, &[RX_B]),
+            Err(SwitchError::NoPeerChannel { device }) if device == "MX Master 3S"
+        ));
+        assert_eq!(plan_to_peer(&[], &[RX_B]), Err(SwitchError::NoDevices));
+    }
+
+    #[test]
+    fn plan_to_peer_skips_devices_already_there() {
+        let c = [channels_to("k", 1, &[Some(RX_A), Some(RX_B)])];
+        assert_eq!(plan_to_peer(&c, &[RX_B]), Ok(vec![]));
     }
 
     fn candidate<'a>(name: &'a str, current: u8, paired: &[bool]) -> SwitchCandidate<'a> {
