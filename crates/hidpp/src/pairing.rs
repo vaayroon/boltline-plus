@@ -122,8 +122,9 @@ pub fn parse_discovery_status(msg: &Message) -> Option<DiscoveryStatus> {
     })
 }
 
-/// Sources disagree on whether the error code is in byte 4 or 5; take the
-/// first non-zero one.
+/// Discovery status error: sources disagree on byte 4 or 5 (both were `00`
+/// in our captures); take the first non-zero one. The short `0x53` frame
+/// carries nothing else there.
 fn status_error(p: &[u8]) -> Option<PairingError> {
     PairingError::from_code(p[0]).or_else(|| PairingError::from_code(p[1]))
 }
@@ -186,9 +187,10 @@ pub fn parse_pairing_status(msg: &Message) -> Option<PairingStatus> {
         0x02 if p.len() > 7 => PairingState::Paired { slot: p[7] },
         other => PairingState::Ended(other),
     };
+    // Frame byte 4 is the error; bytes 5-10 are the device address.
     Some(PairingStatus {
         state,
-        error: status_error(p),
+        error: PairingError::from_code(p[0]),
     })
 }
 
@@ -275,6 +277,18 @@ pub struct DiscoveryCollector {
     pending: Vec<(DiscoveredInfo, Vec<u8>, Option<usize>)>,
 }
 
+/// The name comes over the radio from any device in pairing mode: drop
+/// control characters (terminal escapes) and trailing padding before it is
+/// shown to anyone.
+fn printable_name(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes)
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim_end()
+        .to_owned()
+}
+
 /// A discovered device ready to be paired.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredDevice {
@@ -318,7 +332,7 @@ impl DiscoveryCollector {
                 name.truncate(total);
                 Some(DiscoveredDevice {
                     info,
-                    name: String::from_utf8_lossy(&name).into_owned(),
+                    name: printable_name(&name),
                 })
             }
         }
@@ -551,6 +565,46 @@ mod tests {
                 state: PairingState::Ended(1),
                 error: Some(PairingError::Failed)
             })
+        );
+    }
+
+    #[test]
+    fn discovered_name_drops_control_characters() {
+        let mut c = DiscoveryCollector::default();
+        let name = b"Ev\x1b[2Jil\x07"; // fits one 13-byte chunk
+        c.feed(parse_discovered(&info_frame(2, 0x00)).unwrap());
+        let found = c
+            .feed(parse_discovered(&name_frame(2, 1, name.len() as u8, name)).unwrap())
+            .unwrap();
+        assert_eq!(found.name, "Ev[2Jil");
+    }
+
+    #[test]
+    fn pairing_status_error_is_byte_4_only() {
+        // Real frames: bytes 5-10 carry the device address (docs/protocolo.md).
+        let in_progress = [
+            0x11, 0xFF, 0x54, 0x00, 0x00, 0x95, 0x8D, 0x20, 0x02, 0xF9, 0xD7, 0x00,
+        ];
+        assert_eq!(
+            parse_pairing_status(&frame(&in_progress)).unwrap().error,
+            None
+        );
+        let ended = [
+            0x11, 0xFF, 0x54, 0x01, 0x00, 0xBF, 0xF3, 0xC4, 0x88, 0x7C, 0xDC, 0x00,
+        ];
+        assert_eq!(
+            parse_pairing_status(&frame(&ended)),
+            Some(PairingStatus {
+                state: PairingState::Ended(1),
+                error: None
+            })
+        );
+        let failed = [
+            0x11, 0xFF, 0x54, 0x01, 0x02, 0xBF, 0xF3, 0xC4, 0x88, 0x7C, 0xDC,
+        ];
+        assert_eq!(
+            parse_pairing_status(&frame(&failed)).unwrap().error,
+            Some(PairingError::Failed)
         );
     }
 

@@ -551,16 +551,28 @@ fn pair(timeout: u8) -> anyhow::Result<()> {
             return Err(e);
         }
     };
+    let address: Vec<String> = device
+        .info
+        .address
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect();
     println!(
-        "Found {} ({:?}, wpid {:04X}).",
-        device.name, device.info.kind, device.info.wpid
+        "Found {} ({:?}, wpid {:04X}, address {}).",
+        device.name,
+        device.info.kind,
+        device.info.wpid,
+        address.join(":")
     );
     if !confirm_pair(&device)? {
         let _ = session.cancel_discovery();
         println!("Cancelled. The device leaves pairing mode on its own.");
         return Ok(());
     }
-    session.pair(&device).context("cannot start pairing")?;
+    if let Err(e) = session.pair(&device) {
+        let _ = session.cancel_discovery();
+        return Err(anyhow::Error::new(e).context("cannot start pairing"));
+    }
     let result = wait_for_pairing(&mut session, &device);
     if result.is_err() {
         let _ = session.cancel_pairing();
