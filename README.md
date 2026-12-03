@@ -49,7 +49,7 @@ Protocol notes: `docs/protocolo.md`.
   mouse. Use the keyboard keys to move both. Details in `docs/protocolo.md`.
 - Pairing a device the receiver already knows adds a second entry instead
   of replacing the first; `boltline unpair` removes the one you no longer
-  use. Keyboard pairing (typed passkey) is not tested on hardware yet.
+  use.
 
 ## License
 

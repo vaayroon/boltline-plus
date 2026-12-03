@@ -292,7 +292,7 @@ sees the mouse arrive (`0x1d4b` event) and tells the daemon on the origin
 host over the network to move the keyboard. Needs host discovery and
 authenticated messages.
 
-## Bolt pairing (from public sources; discovery, mouse pairing and unpairing verified on hardware)
+## Bolt pairing (from public sources; discovery, pairing and unpairing verified on hardware)
 
 Protocol facts collected from the behaviour of Solaar (commit `e7304c4`) and
 logiops (commit `d3a6685`), both GPL, read for protocol facts only. Nothing
@@ -396,6 +396,31 @@ out.
   online) and slot 3 (its channel 1 pairing, offline while the mouse is
   on channel 3).
 
+### Keyboard pairing, real capture (MX Keys S, receiver A)
+
+Keyboard on its free channel 3 in pairing mode; the receiver already had
+it in slot 1 (channel 1). `echo yes | boltline pair`, started before the
+keyboard left channel 1, since it cannot type while pairing.
+
+```
+<- 10 01 41 10 41 78 B3                               slot 1 (the keyboard) link lost
+<- 11 FF 4F 00 00 00 10 01 78 B3 BF F3 C4 88 7C DC 01 01 01 CA   info: kind 01, wpid B378, auth 01
+-> 11 FF 82 C1 01 00 BF F3 C4 88 7C DC 01 14 00..     pair: auth 01, entropy 20
+<- 10 FF 82 C1 00 00 00                               write ack
+<- 10 FF 53 02 00 00 00                               discovery ended
+<- 11 FF 54 00 00 BF F3 C4 88 7C DC 00 ..             pairing in progress
+<- 11 FF 4D 06 32 37 31 38 32 31 BF F3 C4 88 7C DC .. passkey "271821"
+<- 11 FF 4E 00 ..                                     entry started
+<- 11 FF 4E 01 ..   (x6)                              one per digit
+<- 11 FF 4E 04 ..                                     Enter: entry done
+<- 11 FF 54 02 00 BF F3 C4 88 7C DC 02 ..             paired, slot 2
+```
+
+- Authentication byte `01` (bit `0x01` set: typed passkey) and entropy 20
+  worked for a keyboard. Byte 17 of the info part is `01` here and `03`
+  for the mouse.
+- As with the mouse, the receiver added slot 2 and kept slot 1.
+
 Entering the passkey:
 
 - Keyboard: type the six digits on the device being paired, then Enter.
@@ -422,5 +447,5 @@ Afterwards `boltline list` showed only slots 1 and 3.
 
 ### Open questions
 
-Error values in `0x53`/`0x54` (only `00` seen), keyboard entropy and
-passkey flow, the full set of `0x54` status values, and timeout units.
+Error values in `0x53`/`0x54` (only `00` seen), the full set of `0x54`
+status values, and timeout units.
