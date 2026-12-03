@@ -20,6 +20,13 @@ Only the HID++ interface is opened up: the receiver's keyboard and mouse
 interfaces stay root-only, so no user process can read keystrokes through
 them.
 
+Trust: HID++ access controls the receiver's pairing. Any member of
+`plugdev`, even without a local session (for example over SSH), could
+unpair your devices or open pairing so that a nearby device can be paired.
+Keep `plugdev` limited to people you trust with your keyboard and mouse. If
+you do not need the daemon before login, remove `GROUP="plugdev",
+MODE="0660"` from the rule to keep the stricter `uaccess`-only access.
+
 Install:
 
 ```sh
