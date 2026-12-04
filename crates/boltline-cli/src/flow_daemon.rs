@@ -273,6 +273,9 @@ fn drain(
             Event::Connected { address } => println!("Flow: connected to {address}."),
             Event::Disconnected { reason } => println!("Flow: disconnected ({reason})."),
             Event::PeerReceivers(list) => tracing::debug!(?list, "flow: peer receivers"),
+            Event::Clipboard { mime, data } => {
+                tracing::debug!(mime, len = data.len(), "flow: clipboard not handled yet");
+            }
             Event::Enter {
                 id,
                 position,

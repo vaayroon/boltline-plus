@@ -56,6 +56,83 @@ pub enum Message {
     Entered {
         id: u32,
     },
+    /// Part of the sender's clipboard: `data` (base64) holds the bytes
+    /// starting at `offset` of content of `total` bytes and type `mime`.
+    /// Parts of one content share `id` and arrive in order.
+    Clip {
+        id: u32,
+        mime: String,
+        total: u32,
+        offset: u32,
+        data: String,
+    },
+}
+
+/// Clipboard text type.
+pub const CLIP_TEXT: &str = "text/plain;charset=utf-8";
+/// Clipboard image type.
+pub const CLIP_PNG: &str = "image/png";
+/// Raw bytes per [`Message::Clip`] part: base64 and JSON keep the message
+/// under the 65535-byte frame.
+pub const CLIP_CHUNK: usize = 45_000;
+
+/// Largest clipboard content accepted for `mime`; `None` for types that are
+/// not accepted at all.
+pub fn clip_limit(mime: &str) -> Option<usize> {
+    match mime {
+        CLIP_TEXT => Some(1 << 20),
+        CLIP_PNG => Some(16 << 20),
+        _ => None,
+    }
+}
+
+const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Standard base64 with padding.
+pub fn base64_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for group in data.chunks(3) {
+        let b = [
+            group[0],
+            *group.get(1).unwrap_or(&0),
+            *group.get(2).unwrap_or(&0),
+        ];
+        let n = u32::from(b[0]) << 16 | u32::from(b[1]) << 8 | u32::from(b[2]);
+        for i in 0..4 {
+            if i <= group.len() {
+                out.push(char::from(BASE64[(n >> (18 - 6 * i) & 0x3f) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// Decodes [`base64_encode`] output; `None` on anything else.
+pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    let bytes = text.as_bytes();
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    let groups = bytes.len() / 4;
+    for (g, group) in bytes.chunks(4).enumerate() {
+        // Padding only at the end of the last group, at most two.
+        let pad = group.iter().rev().take_while(|&&c| c == b'=').count();
+        if pad > 2 || (pad > 0 && g + 1 != groups) {
+            return None;
+        }
+        let mut n = 0u32;
+        for &c in &group[..4 - pad] {
+            let v = BASE64.iter().position(|&x| x == c)? as u32;
+            n = n << 6 | v;
+        }
+        n <<= 6 * pad as u32;
+        let decoded = [(n >> 16) as u8, (n >> 8) as u8, n as u8];
+        out.extend_from_slice(&decoded[..3 - pad]);
+    }
+    Some(out)
 }
 
 /// The Easy-Switch channel (1-based) a device uses to reach the computer
@@ -116,9 +193,58 @@ mod tests {
                 routes: vec![]
             }
         );
+        assert_eq!(
+            Message::decode(
+                br#"{"type":"clip","id":1,"mime":"image/png","total":3,"offset":0,"data":"AAEC"}"#
+            )
+            .unwrap(),
+            Message::Clip {
+                id: 1,
+                mime: CLIP_PNG.into(),
+                total: 3,
+                offset: 0,
+                data: "AAEC".into()
+            }
+        );
         assert!(matches!(
             Message::decode(br#"{"type":"teleport"}"#),
             Err(Error::Protocol(_))
         ));
+    }
+
+    #[test]
+    fn base64_matches_the_standard_vectors() {
+        for (raw, b64) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+            ("hola", "aG9sYQ=="),
+        ] {
+            assert_eq!(base64_encode(raw.as_bytes()), b64);
+            assert_eq!(base64_decode(b64).unwrap(), raw.as_bytes());
+        }
+        let all: Vec<u8> = (0..=255).collect();
+        assert_eq!(base64_decode(&base64_encode(&all)).unwrap(), all);
+        for bad in ["Zg=", "Z===", "Zm9v!", "Zg==Zg==", "=Zg="] {
+            assert_eq!(base64_decode(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_text_and_png_are_accepted_with_their_limits() {
+        assert_eq!(clip_limit(CLIP_TEXT), Some(1 << 20));
+        assert_eq!(clip_limit(CLIP_PNG), Some(16 << 20));
+        assert_eq!(clip_limit("text/html"), None);
+        // A full part fits in one frame.
+        let part = Message::Clip {
+            id: u32::MAX,
+            mime: CLIP_TEXT.into(),
+            total: u32::MAX,
+            offset: u32::MAX,
+            data: base64_encode(&[0xff; CLIP_CHUNK]),
+        };
+        assert!(part.encode().len() <= 65535 - 16);
     }
 }

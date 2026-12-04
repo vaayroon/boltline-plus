@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use crate::Error;
 use crate::link::{Keypair, LinkReader, LinkWriter, Role, handshake, hex, unhex, with_deadline};
-use crate::message::{Message, Route};
+use crate::message::{CLIP_CHUNK, Message, Route, base64_decode, base64_encode, clip_limit};
 use crate::peer::exchange_hello;
 
 /// Time between pings.
@@ -76,6 +76,79 @@ pub enum Event {
     },
     /// The peer reported its receivers.
     PeerReceivers(Vec<ReceiverId>),
+    /// The peer sent its clipboard (type checked against
+    /// [`clip_limit`], size within it).
+    Clipboard {
+        mime: String,
+        data: Vec<u8>,
+    },
+}
+
+/// Clipboard content being received.
+#[derive(Debug)]
+struct Incoming {
+    id: u32,
+    mime: String,
+    total: usize,
+    data: Vec<u8>,
+}
+
+/// Adds one [`Message::Clip`] part. Returns the content once complete.
+/// A part that does not continue the content being received drops it.
+fn take_part(
+    incoming: &mut Option<Incoming>,
+    id: u32,
+    mime: String,
+    total: u32,
+    offset: u32,
+    data: &str,
+) -> Result<Option<(String, Vec<u8>)>, String> {
+    let result = add_part(incoming, id, mime, total, offset, data);
+    if result.is_err() {
+        *incoming = None;
+    }
+    result
+}
+
+fn add_part(
+    incoming: &mut Option<Incoming>,
+    id: u32,
+    mime: String,
+    total: u32,
+    offset: u32,
+    data: &str,
+) -> Result<Option<(String, Vec<u8>)>, String> {
+    let limit = clip_limit(&mime).ok_or_else(|| format!("clipboard type {mime} not accepted"))?;
+    let total = total as usize;
+    if total == 0 || total > limit {
+        return Err(format!("clipboard size {total} not accepted"));
+    }
+    let bytes = base64_decode(data).ok_or("clipboard part is not base64")?;
+    if bytes.is_empty() {
+        return Err("empty clipboard part".into());
+    }
+    if offset == 0 {
+        *incoming = Some(Incoming {
+            id,
+            mime: mime.clone(),
+            total,
+            data: Vec::with_capacity(total),
+        });
+    }
+    let current = incoming
+        .as_mut()
+        .filter(|c| c.id == id && c.mime == mime && c.total == total)
+        .filter(|c| c.data.len() == offset as usize)
+        .ok_or("clipboard part does not continue the content")?;
+    if current.data.len() + bytes.len() > total {
+        return Err("clipboard part goes past the announced size".into());
+    }
+    current.data.extend_from_slice(&bytes);
+    if current.data.len() < total {
+        return Ok(None);
+    }
+    let done = incoming.take().expect("checked above");
+    Ok(Some((done.mime, done.data)))
 }
 
 /// Handle to a running session; dropping it does not stop it, call
@@ -103,6 +176,7 @@ struct Shared {
     /// The `Enter` waiting for its answer: its id and who waits.
     entered: Mutex<Option<(u32, Sender<()>)>>,
     next_enter: AtomicU32,
+    next_clip: AtomicU32,
     handshakes: AtomicUsize,
     stopped: AtomicBool,
 }
@@ -141,6 +215,7 @@ impl Session {
             peer: Mutex::new(Local::default()),
             entered: Mutex::new(None),
             next_enter: AtomicU32::new(1),
+            next_clip: AtomicU32::new(1),
             handshakes: AtomicUsize::new(0),
             stopped: AtomicBool::new(false),
         });
@@ -211,6 +286,31 @@ impl Session {
     /// with this `id`).
     pub fn entered(&self, id: u32) -> Result<(), Error> {
         self.shared.send(&Message::Entered { id })
+    }
+
+    /// Sends clipboard content to the peer, in parts. Blocks until all
+    /// parts are written (other messages go between the parts).
+    pub fn send_clipboard(&self, mime: &str, data: &[u8]) -> Result<(), Error> {
+        let limit = clip_limit(mime)
+            .ok_or_else(|| Error::Protocol(format!("clipboard type {mime} not supported")))?;
+        if data.is_empty() || data.len() > limit {
+            return Err(Error::Protocol(format!(
+                "clipboard content of {} bytes not sent (limit {limit})",
+                data.len()
+            )));
+        }
+        let id = self.shared.next_clip.fetch_add(1, Ordering::SeqCst);
+        let total = u32::try_from(data.len()).expect("within the limit");
+        for (i, part) in data.chunks(CLIP_CHUNK).enumerate() {
+            self.shared.send(&Message::Clip {
+                id,
+                mime: mime.to_owned(),
+                total,
+                offset: u32::try_from(i * CLIP_CHUNK).expect("within the limit"),
+                data: base64_encode(part),
+            })?;
+        }
+        Ok(())
     }
 
     /// Stops all threads and closes the link.
@@ -362,6 +462,8 @@ fn ping_loop(shared: &Arc<Shared>) {
 }
 
 fn read_loop(shared: &Arc<Shared>, mut reader: LinkReader, generation: u64) {
+    // Clipboard parts belong to this connection: a new link starts over.
+    let mut incoming = None;
     loop {
         let message = match reader.recv() {
             Ok(m) => m,
@@ -410,6 +512,17 @@ fn read_loop(shared: &Arc<Shared>, mut reader: LinkReader, generation: u64) {
                 };
                 shared.event(Event::PeerReceivers(list));
             }
+            Message::Clip {
+                id,
+                mime,
+                total,
+                offset,
+                data,
+            } => match take_part(&mut incoming, id, mime, total, offset, &data) {
+                Ok(Some((mime, data))) => shared.event(Event::Clipboard { mime, data }),
+                Ok(None) => {}
+                Err(e) => tracing::debug!(error = %e, "flow: clipboard part dropped"),
+            },
             other => tracing::debug!(?other, "ignoring message"),
         }
     }
@@ -419,6 +532,7 @@ fn read_loop(shared: &Arc<Shared>, mut reader: LinkReader, generation: u64) {
 mod tests {
     use super::*;
     use crate::link::generate_keypair;
+    use crate::message::{CLIP_PNG, CLIP_TEXT};
 
     const A_RX: ReceiverId = [0x1b, 0xea, 0x03, 0x88, 0x54, 0xe8];
     const B_RX: ReceiverId = [0xb9, 0x4e, 0xe2, 0x97, 0x0c, 0xc3];
@@ -637,6 +751,99 @@ mod tests {
         assert!(
             second.join().unwrap().is_err(),
             "second enter satisfied by the late answer to the first"
+        );
+        p.a.0.stop();
+        p.b.0.stop();
+    }
+
+    fn part(
+        id: u32,
+        mime: &str,
+        total: u32,
+        offset: u32,
+        data: &[u8],
+    ) -> (u32, String, u32, u32, String) {
+        (id, mime.to_owned(), total, offset, base64_encode(data))
+    }
+
+    fn feed(
+        inc: &mut Option<Incoming>,
+        p: (u32, String, u32, u32, String),
+    ) -> Result<Option<(String, Vec<u8>)>, String> {
+        take_part(inc, p.0, p.1, p.2, p.3, &p.4)
+    }
+
+    #[test]
+    fn parts_in_order_rebuild_the_content() {
+        let mut inc = None;
+        assert_eq!(feed(&mut inc, part(7, CLIP_TEXT, 5, 0, b"he")), Ok(None));
+        assert_eq!(
+            feed(&mut inc, part(7, CLIP_TEXT, 5, 2, b"llo")),
+            Ok(Some((CLIP_TEXT.to_owned(), b"hello".to_vec())))
+        );
+        assert!(inc.is_none());
+    }
+
+    #[test]
+    fn a_part_that_does_not_continue_drops_the_content() {
+        // Gap.
+        let mut inc = None;
+        feed(&mut inc, part(1, CLIP_TEXT, 6, 0, b"ab")).unwrap();
+        assert!(feed(&mut inc, part(1, CLIP_TEXT, 6, 4, b"ef")).is_err());
+        assert!(inc.is_none());
+        // Another id, without a start.
+        feed(&mut inc, part(1, CLIP_TEXT, 6, 0, b"ab")).unwrap();
+        assert!(feed(&mut inc, part(2, CLIP_TEXT, 6, 2, b"cd")).is_err());
+        // More bytes than announced.
+        feed(&mut inc, part(3, CLIP_TEXT, 3, 0, b"ab")).unwrap();
+        assert!(feed(&mut inc, part(3, CLIP_TEXT, 3, 2, b"cd")).is_err());
+        // A new start replaces an unfinished content.
+        feed(&mut inc, part(4, CLIP_TEXT, 4, 0, b"ab")).unwrap();
+        assert_eq!(
+            feed(&mut inc, part(5, CLIP_TEXT, 1, 0, b"z")),
+            Ok(Some((CLIP_TEXT.to_owned(), b"z".to_vec())))
+        );
+    }
+
+    #[test]
+    fn unknown_types_oversized_empty_or_bad_parts_are_refused() {
+        let mut inc = None;
+        assert!(feed(&mut inc, part(1, "text/html", 1, 0, b"x")).is_err());
+        assert!(feed(&mut inc, part(1, CLIP_TEXT, (1 << 20) + 1, 0, b"x")).is_err());
+        assert!(feed(&mut inc, part(1, CLIP_TEXT, 0, 0, b"")).is_err());
+        assert!(take_part(&mut inc, 1, CLIP_TEXT.into(), 4, 0, "!!!!").is_err());
+        assert!(inc.is_none());
+    }
+
+    #[test]
+    fn clipboard_reaches_the_peer_in_parts() {
+        let p = start_pair(vec![], vec![]);
+        next(&p.a.1);
+        next(&p.b.1);
+        let image: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        p.a.0.send_clipboard(CLIP_PNG, &image).unwrap();
+        assert_eq!(
+            next(&p.b.1),
+            Event::Clipboard {
+                mime: CLIP_PNG.into(),
+                data: image
+            }
+        );
+        assert!(p.a.0.send_clipboard("text/html", b"x").is_err());
+        assert!(
+            p.a.0
+                .send_clipboard(CLIP_TEXT, &vec![b'x'; (1 << 20) + 1])
+                .is_err()
+        );
+        assert!(p.a.0.send_clipboard(CLIP_TEXT, b"").is_err());
+        // Still connected and usable after the refusals.
+        p.a.0.send_clipboard(CLIP_TEXT, b"hola").unwrap();
+        assert_eq!(
+            next(&p.b.1),
+            Event::Clipboard {
+                mime: CLIP_TEXT.into(),
+                data: b"hola".to_vec()
+            }
         );
         p.a.0.stop();
         p.b.0.stop();

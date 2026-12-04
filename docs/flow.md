@@ -159,7 +159,14 @@ JSON inside the encrypted frames, so the set can grow:
 - `Entered { id }`: answer to the `Enter` with the same `id`, the pointer is
   placed. An answer with another id (late, after a timeout) is ignored, and
   the receiver skips an `Enter` older than 1 s.
-- Clipboard messages: added last.
+- `Clip { id, mime, total, offset, data }`: part of the sender's clipboard.
+  `mime` is `text/plain;charset=utf-8` (at most 1 MiB) or `image/png` (at
+  most 16 MiB); `data` is base64 of at most 45000 bytes starting at
+  `offset`, so a part fits in one frame. Parts of one content share `id` and
+  come in order; the content is complete when `total` bytes arrived. A part
+  that does not continue the content (gap, other id, past `total`, other
+  type) drops it; a part with `offset` 0 starts a new one. Parts belong to
+  one connection.
 
 ## Not covered yet
 
