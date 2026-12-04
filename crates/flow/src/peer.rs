@@ -288,7 +288,11 @@ mod tests {
         }
         let (took, r) = server.join().unwrap();
         assert!(r.is_err());
-        assert!(took < TIMEOUT + Duration::from_secs(1), "held for {took:?}");
+        // On Windows, shutting the socket down from the watchdog does not
+        // wake a blocked read: it ends at the next byte or the read timeout,
+        // so the bound there is twice the deadline (see docs/flow.md).
+        let bound = if cfg!(windows) { 2 * TIMEOUT } else { TIMEOUT };
+        assert!(took < bound + Duration::from_secs(1), "held for {took:?}");
     }
 
     #[test]

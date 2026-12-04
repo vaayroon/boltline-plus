@@ -146,7 +146,10 @@ its own clipboard, so it is ready to paste once the devices arrive.
   message arrived in the last 3 seconds. No switch towards an absent peer.
 - **Handshakes**: each incoming connection is authenticated on its own
   thread with an overall deadline of 5 s (at most 8 at a time), so a slow or
-  unknown client cannot block the peer.
+  unknown client cannot block the peer. On Windows the deadline closes the
+  socket but does not wake a read already waiting, so a client sending a
+  byte now and then can hold a slot up to 10 s (deadline plus the 5 s read
+  timeout).
 - Any newly authenticated connection replaces the current one; a
   `boltline flow ping` against a running daemon therefore drops the link for
   about a second, until the dialing side connects again.
