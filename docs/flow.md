@@ -110,6 +110,14 @@ its own clipboard, so it is ready to paste once the devices arrive.
   (it runs in its own thread, after the switch).
 - `--dry-run` sends nothing (it never hands over) and prints what it would
   write instead of writing.
+- `boltline flow clipboard off` (or `clipboard = false` in `flow.toml`)
+  turns sharing off on that computer: it neither reads its clipboard to send
+  it nor writes what the other computer sends (the daemon says it ignored
+  it). The daemon reads the setting at each use, so no restart is needed;
+  if the file cannot be read, nothing is shared. `boltline flow clipboard`
+  shows the setting.
+- The primary selection (middle-click paste) is not shared: it changes with
+  every text selection, so anything highlighted would travel.
 - `boltline desktop` shows the clipboard backend, the offered types and what
   would be sent (size only, never the content). Logs give type and size only.
 
@@ -167,6 +175,8 @@ Under `$XDG_CONFIG_HOME/boltline/` (default `~/.config/boltline/`):
 - `flow-key`: this computer's private key, mode 0600.
 - `flow.toml`: listen port, peer address, peer public key, and the side of
   the screen the peer is on (`left`, `right`, `top`, `bottom`).
+  `clipboard = false` turns clipboard sharing off; the key is written only
+  when off, and versions before it refuse a file that has it.
 
 ## Messages
 

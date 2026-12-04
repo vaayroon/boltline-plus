@@ -132,6 +132,22 @@ enum FlowCommand {
         #[arg(value_enum)]
         side: SideArg,
     },
+    /// Show or set clipboard sharing with the paired computer.
+    ///
+    /// On (the default), the clipboard goes with the pointer at each
+    /// hand-over and what the other computer sends is written here. Off,
+    /// this computer neither sends its clipboard nor accepts the other's.
+    /// The running daemon applies a change at the next hand-over.
+    Clipboard {
+        #[arg(value_enum)]
+        state: Option<OnOff>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum OnOff {
+    On,
+    Off,
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -961,6 +977,25 @@ fn flow_command(cmd: FlowCommand) -> anyhow::Result<()> {
                 format!("{side:?}").to_lowercase(),
                 dir.join("flow.toml").display()
             );
+            Ok(())
+        }
+        FlowCommand::Clipboard { state } => {
+            let path = dir.join("flow.toml");
+            match state {
+                None => println!(
+                    "Clipboard sharing: {}.",
+                    if config.clipboard { "on" } else { "off" }
+                ),
+                Some(state) => {
+                    config.clipboard = state == OnOff::On;
+                    config.save(&dir)?;
+                    println!(
+                        "Clipboard sharing is now {}. Saved in {}.",
+                        if config.clipboard { "on" } else { "off" },
+                        path.display()
+                    );
+                }
+            }
             Ok(())
         }
         FlowCommand::Ping => {

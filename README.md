@@ -27,8 +27,10 @@ Linux, written in Rust. Windows support is planned.
   the other computer once, comparing a 6-digit code on both screens;
   `boltline flow serve` and `boltline flow ping` check the encrypted link
   (TCP port 58710). `boltline flow side left|right|top|bottom` changes the
-  side where the other computer is, without pairing again. Groundwork for
-  Flow, see `docs/flow.md`.
+  side where the other computer is, without pairing again. `boltline flow
+  clipboard [on|off]` shows or sets clipboard sharing (on by default; off,
+  this computer neither sends nor accepts clipboard content). See
+  `docs/flow.md`.
 
 ## Install (Debian, Ubuntu)
 

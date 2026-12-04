@@ -43,6 +43,10 @@ pub struct Peer {
 pub struct Config {
     #[serde(default = "default_port")]
     pub port: u16,
+    /// Share the clipboard with the peer (send at a hand-over, accept what
+    /// it sends). Written only when off, so older versions read the file.
+    #[serde(default = "on", skip_serializing_if = "is_on")]
+    pub clipboard: bool,
     pub peer: Option<Peer>,
 }
 
@@ -50,10 +54,19 @@ fn default_port() -> u16 {
     DEFAULT_PORT
 }
 
+fn on() -> bool {
+    true
+}
+
+fn is_on(value: &bool) -> bool {
+    *value
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
             port: DEFAULT_PORT,
+            clipboard: true,
             peer: None,
         }
     }
@@ -232,11 +245,32 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_sharing_is_on_by_default_and_saved_only_when_off() {
+        let dir = scratch("clipboard");
+        assert!(Config::load(&dir).unwrap().clipboard);
+        // Files written by older versions have no `clipboard` key.
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("flow.toml"), "port = 58710\n").unwrap();
+        assert!(Config::load(&dir).unwrap().clipboard);
+        let mut cfg = Config::default();
+        cfg.save(&dir).unwrap();
+        let on = std::fs::read_to_string(dir.join("flow.toml")).unwrap();
+        assert!(!on.contains("clipboard"), "{on}");
+        cfg.clipboard = false;
+        cfg.save(&dir).unwrap();
+        let off = std::fs::read_to_string(dir.join("flow.toml")).unwrap();
+        assert!(off.contains("clipboard = false"), "{off}");
+        assert_eq!(Config::load(&dir).unwrap(), cfg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn missing_config_gives_defaults_and_saved_config_round_trips() {
         let dir = scratch("config");
         assert_eq!(Config::load(&dir).unwrap(), Config::default());
         let cfg = Config {
             port: 60000,
+            clipboard: true,
             peer: Some(Peer {
                 address: "192.168.1.20".into(),
                 key: "ab".repeat(32),
