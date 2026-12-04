@@ -11,6 +11,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::Error;
+use crate::session_env::SessionEnv;
 
 /// Largest text read or written, in bytes.
 pub const TEXT_MAX: usize = 1 << 20;
@@ -186,8 +187,21 @@ pub trait Run {
     fn input(&mut self, program: &str, args: &[String], input: &[u8]) -> Result<(), Error>;
 }
 
-/// Runs real programs with a timeout.
-pub struct Programs;
+/// Runs real programs with a timeout, with the session variables they
+/// need (see [`SessionEnv`]).
+#[derive(Debug, Clone, Default)]
+pub struct Programs {
+    env: Vec<(String, String)>,
+}
+
+impl Programs {
+    /// Programs started with the variables of `env`.
+    pub fn new(env: &SessionEnv) -> Self {
+        Self {
+            env: env.vars().to_vec(),
+        }
+    }
+}
 
 impl Run for Programs {
     fn output(
@@ -199,6 +213,7 @@ impl Run for Programs {
         let deadline = Instant::now() + TIMEOUT;
         let mut child = Command::new(program)
             .args(args)
+            .envs(self.env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -239,6 +254,7 @@ impl Run for Programs {
         let deadline = Instant::now() + TIMEOUT;
         let mut child = Command::new(program)
             .args(args)
+            .envs(self.env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -289,13 +305,12 @@ pub struct Tools<R = Programs> {
 }
 
 impl Tools<Programs> {
-    /// Backend for the session type found in the environment.
+    /// Backend for the graphical session ([`SessionEnv::current`]).
     pub fn from_env() -> Result<Self, Error> {
-        let wayland = std::env::var("WAYLAND_DISPLAY").ok();
-        let display = std::env::var("DISPLAY").ok();
-        let session = Session::detect(wayland.as_deref(), display.as_deref())
+        let env = SessionEnv::current();
+        let session = Session::detect(env.get("WAYLAND_DISPLAY"), env.get("DISPLAY"))
             .ok_or_else(|| Error::NotFound("neither WAYLAND_DISPLAY nor DISPLAY is set".into()))?;
-        Ok(Self::new(session, Programs))
+        Ok(Self::new(session, Programs::new(&env)))
     }
 }
 
@@ -520,7 +535,7 @@ mod tests {
 
     #[test]
     fn programs_pass_input_cap_output_and_time_out() {
-        let mut p = Programs;
+        let mut p = Programs::default();
         assert_eq!(
             p.output("printf", &s(&["abc"]), 10).unwrap(),
             Some(b"abc".to_vec())

@@ -11,6 +11,8 @@ pub mod clipboard;
 pub mod edge;
 #[cfg(unix)]
 pub mod qtile;
+#[cfg(unix)]
+pub mod session_env;
 
 /// A screen in desktop coordinates (pixels).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

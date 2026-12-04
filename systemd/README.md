@@ -29,6 +29,23 @@ systemctl --user enable --now boltline-daemon.service
 The unit runs `boltline` by name; systemd looks for it in `/usr/local/bin`
 and `/usr/bin` (not in `~/.cargo/bin`).
 
+## Flow
+
+The service starts at boot, before you log in, so it has no display of its
+own. For Flow (pointer and clipboard), the daemon takes the graphical
+session's variables from your systemd user manager once you log in. Check
+that your session tells it:
+
+```sh
+systemctl --user show-environment | grep -E '^(WAYLAND_DISPLAY|DISPLAY)='
+```
+
+If nothing is printed, add this to your session's autostart:
+
+```sh
+systemctl --user import-environment WAYLAND_DISPLAY DISPLAY XAUTHORITY
+```
+
 ## Check
 
 ```sh

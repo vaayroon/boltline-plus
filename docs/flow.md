@@ -100,9 +100,15 @@ its own clipboard, so it is ready to paste once the devices arrive.
   image wins when both are offered. Other types (files, HTML only) are not
   sent.
 - Tools: `wl-paste` / `wl-copy` (package `wl-clipboard`) when
-  `WAYLAND_DISPLAY` is set, else `xclip` when `DISPLAY` is set. The daemon
-  needs those variables, like the pointer backend. Each tool run is limited
-  to 3 s.
+  `WAYLAND_DISPLAY` is set, else `xclip` when `DISPLAY` is set. Each tool
+  run is limited to 3 s.
+- A daemon without those variables (the systemd user service starts at
+  boot, before login) reads `WAYLAND_DISPLAY`, `DISPLAY` and `XAUTHORITY`
+  from the user's systemd manager (`systemctl --user show-environment`) at
+  each use, so the clipboard and the Qtile socket work once the session
+  has told it. Desktops that do not tell systemd need, at login:
+  `systemctl --user import-environment WAYLAND_DISPLAY DISPLAY XAUTHORITY`
+  (or `dbus-update-activation-environment --systemd ...`).
 - Content both computers already have (the last one sent or received) is
   not sent again.
 - The keyboard's Easy-Switch key also sends it, when the new channel leads
