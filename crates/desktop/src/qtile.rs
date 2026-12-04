@@ -32,19 +32,23 @@ impl Qtile {
         }
     }
 
-    /// Finds the socket of the running Qtile from the environment.
+    /// Finds the socket of the running Qtile from the graphical session
+    /// ([`SessionEnv::current`](crate::session_env::SessionEnv::current)).
     pub fn from_env() -> Result<Self, Error> {
         let cache = std::env::var_os("XDG_CACHE_HOME")
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
             .ok_or_else(|| Error::NotFound("neither XDG_CACHE_HOME nor HOME is set".into()))?;
-        let wayland = std::env::var("WAYLAND_DISPLAY").ok();
-        let display = std::env::var("DISPLAY").ok();
-        socket_candidates(&cache.join("qtile"), wayland.as_deref(), display.as_deref())
-            .into_iter()
-            .next()
-            .map(Self::new)
-            .ok_or_else(|| Error::NotFound("no Qtile IPC socket found".into()))
+        let env = crate::session_env::SessionEnv::current();
+        socket_candidates(
+            &cache.join("qtile"),
+            env.get("WAYLAND_DISPLAY"),
+            env.get("DISPLAY"),
+        )
+        .into_iter()
+        .next()
+        .map(Self::new)
+        .ok_or_else(|| Error::NotFound("no Qtile IPC socket found".into()))
     }
 
     /// Runs one command and returns its result.
