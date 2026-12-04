@@ -116,6 +116,8 @@ its own clipboard, so it is ready to paste once the devices arrive.
   it). The daemon reads the setting at each use, so no restart is needed;
   if the file cannot be read, nothing is shared. `boltline flow clipboard`
   shows the setting.
+- Two contents arriving within moments of each other may be written in
+  either order (each write runs in its own thread).
 - The primary selection (middle-click paste) is not shared: it changes with
   every text selection, so anything highlighted would travel.
 - `boltline desktop` shows the clipboard backend, the offered types and what

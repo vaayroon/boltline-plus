@@ -178,8 +178,6 @@ struct State {
     screens: Vec<Screen>,
     screens_at: Instant,
     known: Known,
-    #[cfg(unix)]
-    synced: crate::flow_clip::Synced,
     /// False right after a switch or an entry, until the pointer moves away
     /// from the edge: one crossing gives one switch.
     armed: bool,
@@ -199,9 +197,11 @@ fn run(
     let s = session.clone();
     let k = known.clone();
     std::thread::spawn(move || refresh_loop(&s, own, &k));
-    // Survives a lost desktop: what both computers have in their clipboard.
-    #[cfg(unix)]
-    let synced = crate::flow_clip::Synced::default();
+    // Survives a lost desktop, and applies without one.
+    let clip = ClipCtx {
+        dry_run,
+        ..ClipCtx::default()
+    };
     let mut desktop_problem = Notice::default();
     loop {
         let mut pointer = match open_desktop() {
@@ -210,7 +210,7 @@ fn run(
                 if let Some(m) = desktop_problem.update(e.to_string()) {
                     println!("Flow: waiting for the desktop ({m}).");
                 }
-                drain(session, events, None, &mut None);
+                drain(session, events, None, &mut None, &clip);
                 std::thread::sleep(DESKTOP_RETRY);
                 continue;
             }
@@ -227,12 +227,10 @@ fn run(
             screens: Vec::new(),
             screens_at: Instant::now() - SCREENS_EVERY,
             known: known.clone(),
-            #[cfg(unix)]
-            synced: synced.clone(),
             armed: true,
         });
         loop {
-            if let Err(e) = step(session, events, pointer.as_mut(), &mut state) {
+            if let Err(e) = step(session, events, pointer.as_mut(), &mut state, &clip) {
                 println!("Flow: desktop lost ({e}); looking for it again.");
                 break;
             }
@@ -274,13 +272,16 @@ fn drain(
     events: &Receiver<Event>,
     mut pointer: Option<&mut dyn Pointer>,
     state: &mut Option<State>,
+    clip: &ClipCtx,
 ) {
     while let Ok(event) = events.try_recv() {
         match event {
             Event::Connected { address } => println!("Flow: connected to {address}."),
             Event::Disconnected { reason } => println!("Flow: disconnected ({reason})."),
             Event::PeerReceivers(list) => tracing::debug!(?list, "flow: peer receivers"),
-            Event::Clipboard { mime, data } => received_clipboard(state.as_ref(), mime, data),
+            Event::Clipboard { mime, data } => {
+                received_clipboard(clip, mime, data);
+            }
             Event::Enter {
                 id,
                 position,
@@ -324,6 +325,7 @@ fn step(
     events: &Receiver<Event>,
     pointer: &mut dyn Pointer,
     state: &mut Option<State>,
+    clip: &ClipCtx,
 ) -> Result<(), desktop::Error> {
     {
         let st = state.as_mut().expect("state is set while watching");
@@ -332,7 +334,7 @@ fn step(
             st.screens_at = Instant::now();
         }
     }
-    drain(session, events, Some(&mut *pointer), state);
+    drain(session, events, Some(&mut *pointer), state, clip);
     let st = state.as_mut().expect("state is set while watching");
     let at = pointer.position()?;
     if !st.armed {
@@ -360,29 +362,37 @@ fn step(
     if !st.dry_run {
         // The clipboard goes with the pointer.
         #[cfg(unix)]
-        crate::flow_clip::send_in_background(session.clone(), st.synced.clone());
+        crate::flow_clip::send_in_background(session.clone(), clip.synced.clone());
     }
     Ok(())
 }
 
-/// Clipboard content from the peer: written here, except in a dry run.
-fn received_clipboard(state: Option<&State>, mime: String, data: Vec<u8>) {
+/// Clipboard settings of the daemon, kept while the desktop is away.
+#[derive(Clone, Default)]
+struct ClipCtx {
+    dry_run: bool,
+    /// What both computers have in their clipboard.
+    #[cfg(unix)]
+    synced: crate::flow_clip::Synced,
+}
+
+/// Clipboard content from the peer: written here, except in a dry run (also
+/// while there is no desktop). Returns whether a write was started.
+fn received_clipboard(clip: &ClipCtx, mime: String, data: Vec<u8>) -> bool {
     #[cfg(unix)]
     {
-        // Without a desktop yet there is no state: write anyway, the
-        // clipboard tools only need the session's display variables.
-        let dry_run = state.is_some_and(|st| st.dry_run);
-        if dry_run {
+        if clip.dry_run {
             println!("{}", crate::flow_clip::dry_run_note(&mime, data.len()));
-            return;
+            return false;
         }
-        let synced = state.map(|st| st.synced.clone()).unwrap_or_default();
-        crate::flow_clip::write_in_background(synced, mime, data);
+        crate::flow_clip::write_in_background(clip.synced.clone(), mime, data);
+        true
     }
     #[cfg(not(unix))]
     {
-        let _ = state;
+        let _ = clip;
         tracing::debug!(mime, len = data.len(), "flow: no clipboard backend here");
+        false
     }
 }
 
@@ -509,11 +519,15 @@ mod tests {
             screens: fake.screens().unwrap(),
             screens_at: Instant::now(),
             known: Known::default(),
-            #[cfg(unix)]
-            synced: Default::default(),
             armed: true,
         });
-        drain(&session, &events, Some(&mut fake), &mut state);
+        drain(
+            &session,
+            &events,
+            Some(&mut fake),
+            &mut state,
+            &ClipCtx::default(),
+        );
         session.stop();
         fake.warps
     }
@@ -582,13 +596,11 @@ mod tests {
             screens: fake.screens().unwrap(),
             screens_at: Instant::now(),
             known: Known::default(),
-            #[cfg(unix)]
-            synced: Default::default(),
             armed: true,
         });
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
-            drain(&b, &brx, Some(&mut fake), &mut state);
+            drain(&b, &brx, Some(&mut fake), &mut state, &ClipCtx::default());
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(
@@ -598,5 +610,20 @@ mod tests {
         assert!(fake.warps.is_empty());
         a.stop();
         b.stop();
+    }
+
+    /// Verifier N1: a dry run never writes the clipboard, with or without a
+    /// desktop.
+    #[test]
+    fn dry_run_never_writes_received_clipboard() {
+        let clip = ClipCtx {
+            dry_run: true,
+            ..ClipCtx::default()
+        };
+        assert!(!received_clipboard(
+            &clip,
+            flow::message::CLIP_TEXT.into(),
+            b"hola".to_vec()
+        ));
     }
 }

@@ -87,6 +87,18 @@ pub fn clip_limit(mime: &str) -> Option<usize> {
 }
 
 const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const INVALID: u8 = 0xff;
+/// Value of each byte in [`BASE64`], [`INVALID`] for the others: one lookup
+/// per character (images are up to 22M characters).
+const BASE64_VALUE: [u8; 256] = {
+    let mut table = [INVALID; 256];
+    let mut i = 0;
+    while i < 64 {
+        table[BASE64[i] as usize] = i as u8;
+        i += 1;
+    }
+    table
+};
 
 /// Standard base64 with padding.
 pub fn base64_encode(data: &[u8]) -> String {
@@ -125,8 +137,11 @@ pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
         }
         let mut n = 0u32;
         for &c in &group[..4 - pad] {
-            let v = BASE64.iter().position(|&x| x == c)? as u32;
-            n = n << 6 | v;
+            let v = BASE64_VALUE[usize::from(c)];
+            if v == INVALID {
+                return None;
+            }
+            n = n << 6 | u32::from(v);
         }
         n <<= 6 * pad as u32;
         let decoded = [(n >> 16) as u8, (n >> 8) as u8, n as u8];
