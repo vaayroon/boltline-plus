@@ -1,8 +1,10 @@
 //! System-wide discovery of receivers and devices.
 
+use std::sync::Mutex;
+
 use crate::channel::Channel;
 use crate::device::{Battery, Device, HostInfo, Presence, ping};
-use crate::error::Error;
+use crate::error::{Error, ProtocolError};
 use crate::message::RECEIVER_INDEX;
 use crate::receiver::{MAX_SLOTS, PairedDevice, Receiver, ReceiverKind};
 use crate::transport::hidapi::{Bus, HidBackend, InterfaceInfo};
@@ -137,13 +139,27 @@ fn details_if_online<T: crate::transport::Transport>(
 /// Enumerates every Logitech HID++ interface and what is behind it.
 /// Interfaces that cannot be opened are logged and skipped.
 pub fn discover(backend: &HidBackend) -> Vec<Node> {
+    // Every program reading a receiver sees every reply, and an error reply
+    // ("empty slot") does not say which slot it is about: two lookups at
+    // once can make each other miss devices. One lookup at a time in this
+    // process (the daemon looks up from several threads); other programs
+    // reading at the same moment can still collide.
+    static LOOKUP: Mutex<()> = Mutex::new(());
+    let _one_at_a_time = LOOKUP.lock().unwrap_or_else(|e| e.into_inner());
     backend
         .enumerate()
         .into_iter()
         .filter_map(|info| match probe(backend, info.clone()) {
             Ok(node) => Some(node),
             Err(e) => {
-                tracing::warn!(path = %info.path(), error = %e, "skipping interface");
+                // An HID++ 1.0 error reply means something answered that is not
+                // a receiver or device we handle (e.g. a gaming receiver):
+                // normal, and repeated at every lookup.
+                if matches!(e, Error::Protocol(ProtocolError::Hidpp10 { .. })) {
+                    tracing::debug!(path = %info.path(), error = %e, "skipping interface");
+                } else {
+                    tracing::warn!(path = %info.path(), error = %e, "skipping interface");
+                }
                 None
             }
         })

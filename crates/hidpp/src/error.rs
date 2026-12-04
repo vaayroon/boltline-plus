@@ -24,6 +24,18 @@ impl Error {
     pub fn transport(err: impl std::error::Error + Send + Sync + 'static) -> Self {
         Self::Transport(Box::new(err))
     }
+
+    /// The receiver says the device is not connected to it (switched to
+    /// another computer, asleep or off): expected, not a fault.
+    pub fn is_device_away(&self) -> bool {
+        matches!(
+            self,
+            Self::Protocol(ProtocolError::Hidpp10 {
+                code: Hidpp10ErrorCode::ConnectFail,
+                ..
+            })
+        )
+    }
 }
 
 /// A raw report could not be decoded, or a message could not be built.
@@ -146,5 +158,22 @@ mod tests {
         assert_eq!(Hidpp10ErrorCode::from(0x42), Hidpp10ErrorCode::Other(0x42));
         assert_eq!(Hidpp20ErrorCode::from(0x09), Hidpp20ErrorCode::Unsupported);
         assert_eq!(Hidpp20ErrorCode::from(0x42), Hidpp20ErrorCode::Other(0x42));
+    }
+
+    #[test]
+    fn device_away_is_only_a_receiver_connect_failure() {
+        let away = Error::Protocol(ProtocolError::Hidpp10 {
+            sub_id: 0x00,
+            address: 0x0A,
+            code: Hidpp10ErrorCode::ConnectFail,
+        });
+        let invalid = Error::Protocol(ProtocolError::Hidpp10 {
+            sub_id: 0x83,
+            address: 0xB5,
+            code: Hidpp10ErrorCode::InvalidValue,
+        });
+        assert!(away.is_device_away());
+        assert!(!invalid.is_device_away());
+        assert!(!Error::Timeout(std::time::Duration::from_secs(1)).is_device_away());
     }
 }

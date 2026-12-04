@@ -26,6 +26,11 @@ pub const HIDPP20_ERROR_FEATURE_INDEX: u8 = 0xFF;
 /// Size of the header shared by every report kind.
 pub const HEADER_LEN: usize = 4;
 
+/// HID++ 1.0 "read long register" sub-ID.
+pub(crate) const READ_LONG_REGISTER: u8 = 0x83;
+/// Receiver information register; its pages echo the page number.
+pub(crate) const REG_RECEIVER_INFO: u8 = 0xB5;
+
 const MAX_PARAMS_LEN: usize = ReportKind::VeryLong.report_len() - HEADER_LEN;
 
 /// HID++ report kinds, identified by their HID report ID.
@@ -273,6 +278,11 @@ impl Message {
             return false;
         }
         if self.sub_id == request.sub_id && self.address == request.address {
+            // Receiver info pages echo the page asked for. Every program
+            // reading the receiver sees every reply, so check it.
+            if self.sub_id == READ_LONG_REGISTER && self.address == REG_RECEIVER_INFO {
+                return self.params[0] == request.params[0];
+            }
             return true;
         }
         match self.protocol_error() {
@@ -444,6 +454,24 @@ mod tests {
         let reply = Message::decode(&raw).unwrap();
         assert_eq!(reply.protocol_error(), None);
         assert!(reply.answers(&request));
+    }
+
+    #[test]
+    fn receiver_info_reply_for_another_page_does_not_match() {
+        // Two programs reading the same receiver see each other's replies:
+        // a page 0x53 reply must not answer a request for page 0x54.
+        let request = Message::new(ReportKind::Short, 0xFF, 0x83, 0xB5, &[0x54]).unwrap();
+        let mut raw = vec![0x11, 0xFF, 0x83, 0xB5, 0x53, 0x02, 0x34];
+        raw.resize(20, 0);
+        let other_page = Message::decode(&raw).unwrap();
+        raw[4] = 0x54;
+        let same_page = Message::decode(&raw).unwrap();
+        assert!(!other_page.answers(&request));
+        assert!(same_page.answers(&request));
+        // Other registers do not echo their parameters.
+        let state = Message::new(ReportKind::Short, 0xFF, 0x81, 0x02, &[]).unwrap();
+        let reply = Message::decode(&[0x10, 0xFF, 0x81, 0x02, 0x00, 0x02, 0x00]).unwrap();
+        assert!(reply.answers(&state));
     }
 
     #[test]

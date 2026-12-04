@@ -153,7 +153,11 @@ impl<T: Transport> Follower<T> {
         let retry_after = match result {
             Ok(_) => None,
             Err(e) => {
-                tracing::warn!(index, error = %e, "cannot resolve Change Host");
+                if e.is_device_away() {
+                    tracing::debug!(index, error = %e, "cannot resolve Change Host");
+                } else {
+                    tracing::warn!(index, error = %e, "cannot resolve Change Host");
+                }
                 Some(Instant::now() + PREPARE_RETRY)
             }
         };
@@ -205,7 +209,7 @@ impl<T: Transport> Follower<T> {
             };
             let slots = self
                 .with_device(index, |d| d.host_slots())
-                .map_err(|e| tracing::warn!(index, error = %e, "cannot read host slots"))
+                .map_err(|e| warn_unless_away(index, &e, "cannot read host slots"))
                 .ok();
             known.push((index, self.devices[&index].name.clone(), host, slots));
         }
@@ -271,6 +275,16 @@ pub fn watch<T: Transport>(
                 Err(e) => return e,
             }
         }
+    }
+}
+
+/// Logs `what` as a warning, or at debug level when the device is simply
+/// not connected (it left between two reads).
+fn warn_unless_away(index: u8, e: &Error, what: &str) {
+    if e.is_device_away() {
+        tracing::debug!(index, error = %e, "{what}");
+    } else {
+        tracing::warn!(index, error = %e, "{what}");
     }
 }
 

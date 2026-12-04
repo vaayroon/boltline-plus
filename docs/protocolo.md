@@ -104,6 +104,15 @@ Real replies:
 Bytes 8..12 are not decoded yet. An empty slot answers with HID++ 1.0 error
 `UnknownDevice` (`0x08`).
 
+**Several readers at once.** hidraw gives every reply to every program (and
+thread) that has the receiver open. Successful `0xB5` replies echo the
+sub-register, so a reply for another page is ignored. The error reply for
+an empty slot (`8F 83 B5 08`) does not say which page it answers: two
+lookups at once made each other miss devices (seen on PC1 with two threads:
+1 of 2 devices found in about half the runs). The library runs one lookup
+at a time per process; another program reading at the same moment can still
+collide (for example `boltline list` while the daemon looks up).
+
 **Device name**: sub-register `0x60 + slot`, second request byte = chunk
 number starting at 1.
 
@@ -484,3 +493,30 @@ type, the rule does not apply and only the "paired" check remains.
 
 Error values in `0x53`/`0x54` (only `00` seen), the full set of `0x54`
 status values, and timeout units.
+
+## Qtile IPC (desktop backend for Flow)
+
+Qtile 0.37.1, read from its sources (`libqtile/ipc.py`,
+`libqtile/command/interface.py`) and tested on PC1 (Qtile on X11).
+
+- Socket: `$XDG_CACHE_HOME/qtile/qtilesocket.<display>`, where the display
+  is `WAYLAND_DISPLAY`, else `DISPLAY`, else `wayland-0` or `:0` if present.
+  Old sockets of past sessions stay in the directory and refuse
+  connections.
+- One request per connection: the client sends JSON
+  `[selectors, command, args, kwargs, lifted]`, shuts down its write side,
+  and reads the JSON reply `[status, result]` (`0` success, `1` error, `2`
+  exception).
+- `lifted` must be `true` from JSON: with `false`, commands that are not
+  bound methods (such as `eval`) fail inside Qtile on the argument list and
+  the reply is empty.
+- `get_screens` (root): list of `{index, group, x, y, width, height, gaps}`.
+  PC1: three 1920x1080 screens at x = 1920, 0, 3840.
+- `eval` (root) returns the `repr` of the value as text:
+  `self.core.get_mouse_position()` gives `"(2725, 428)"`, `self.core.name`
+  gives `"x11"` (or `"wayland"`), `self.core.warp_pointer(x, y)` moves the
+  pointer. Both backends implement these two core methods.
+- A position query takes about 0.5 ms (median of 200, p95 0.9 ms).
+- Verified with `boltline desktop` on PC1 (Qtile on X11, 3 screens) and PC2
+  (Qtile on Wayland: `qtile (wayland)`, screens 1920x1080 at x = 1920 and
+  0).

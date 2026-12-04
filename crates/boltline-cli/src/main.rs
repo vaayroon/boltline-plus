@@ -2,16 +2,20 @@
 
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
-use hidpp::device::{Battery, ChargingStatus, Device, HostInfo, Presence};
+use hidpp::device::{Battery, ChargingStatus, Device, HostInfo, HostSlot, Presence};
 use hidpp::discovery::{DeviceDetails, DeviceEntry, Node, devices, discover};
 use hidpp::feature;
 use hidpp::pairing::{self, DiscoveredDevice, Session};
 use hidpp::receiver::ReceiverKind;
-use hidpp::switch::{SwitchCandidate, plan};
+use hidpp::switch::{Move, SwitchCandidate, plan};
 use hidpp::sync::{Event, Follower, TrackedDevice, watch};
 use hidpp::transport::hidapi::{HidBackend, HidapiTransport};
 use hidpp::{Channel, RECEIVER_INDEX};
 use tracing_subscriber::EnvFilter;
+
+#[cfg(unix)]
+mod flow_clip;
+mod flow_daemon;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -59,6 +63,12 @@ enum Command {
     /// channel has a paired host that is not the receiver it uses now. Runs
     /// until interrupted (Ctrl+C); if the receiver is missing or unplugged,
     /// it waits and looks for it again.
+    ///
+    /// With a paired computer (`boltline flow pair`, `boltline flow side`),
+    /// also Flow: at the screen edge facing that computer, keyboard and
+    /// mouse switch to it when its daemon answers, and the clipboard goes
+    /// with them (also when the keyboard's Easy-Switch key leads there; see
+    /// docs/flow.md).
     Daemon {
         /// Report what would be switched without switching.
         #[arg(long)]
@@ -75,6 +85,16 @@ enum Command {
         #[arg(long, default_value_t = 30)]
         timeout: u8,
     },
+    /// Link with the other computer for Flow (pairing and checks).
+    #[command(subcommand)]
+    Flow(FlowCommand),
+    /// Show the desktop backend, the screens, the pointer position and what
+    /// the clipboard offers.
+    ///
+    /// Read-only (the clipboard content is not printed). Supported desktops:
+    /// Qtile (X11 and Wayland); clipboard through wl-clipboard (Wayland) or
+    /// xclip (X11).
+    Desktop,
     /// Remove a device from its Bolt receiver.
     ///
     /// The device stops working on the Easy-Switch channel paired with this
@@ -86,6 +106,69 @@ enum Command {
         #[arg(short, long)]
         yes: bool,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum FlowCommand {
+    /// Pair with the other computer, once.
+    ///
+    /// Run `boltline flow pair` on one computer (it waits), then
+    /// `boltline flow pair <address>` on the other. Both show a 6-digit code:
+    /// confirm only if the codes are the same on both screens.
+    Pair {
+        /// Address of the computer that is waiting (host or IP, optional :port).
+        address: Option<String>,
+        /// Side of this computer's screens where the other computer is.
+        #[arg(long, value_enum)]
+        side: Option<SideArg>,
+    },
+    /// Answer the paired computer's checks until interrupted (Ctrl+C).
+    Serve,
+    /// Check that the paired computer answers, through the encrypted link.
+    Ping,
+    /// Set the side of this computer's screens where the paired computer is.
+    ///
+    /// The pointer goes to the other computer through the outer edge of all
+    /// screens on that side. Run it on both computers (opposite sides).
+    Side {
+        #[arg(value_enum)]
+        side: SideArg,
+    },
+    /// Show or set clipboard sharing with the paired computer.
+    ///
+    /// On (the default), the clipboard goes with the pointer at each
+    /// hand-over and what the other computer sends is written here. Off,
+    /// this computer neither sends its clipboard nor accepts the other's.
+    /// The running daemon applies a change at the next hand-over.
+    Clipboard {
+        #[arg(value_enum)]
+        state: Option<OnOff>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum OnOff {
+    On,
+    Off,
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum SideArg {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl From<SideArg> for flow::config::Side {
+    fn from(s: SideArg) -> Self {
+        match s {
+            SideArg::Left => Self::Left,
+            SideArg::Right => Self::Right,
+            SideArg::Top => Self::Top,
+            SideArg::Bottom => Self::Bottom,
+        }
+    }
 }
 
 fn init_tracing(verbose: u8) {
@@ -116,6 +199,8 @@ fn main() -> anyhow::Result<()> {
         Command::Daemon { dry_run } => daemon(dry_run),
         Command::Pair { timeout } => pair(timeout),
         Command::Unpair { device, yes } => unpair(&device, yes),
+        Command::Desktop => desktop_info(),
+        Command::Flow(cmd) => flow_command(cmd),
     }
 }
 
@@ -300,32 +385,116 @@ fn features(selector: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A device that supports Easy-Switch, with its channel state.
+struct SwitchTarget {
+    entry: DeviceEntry,
+    host: HostInfo,
+    /// Pairing state per channel, `None` if it could not be read.
+    slots: Option<Vec<HostSlot>>,
+}
+
+/// Connected devices that support Easy-Switch, with their channels.
+fn switch_targets(backend: &HidBackend) -> anyhow::Result<Vec<SwitchTarget>> {
+    Ok(switch_targets_checked(backend)?.0)
+}
+
+/// Like [`switch_targets`], plus the names of connected devices whose
+/// details could not be read at all (they may support Easy-Switch).
+fn switch_targets_checked(
+    backend: &HidBackend,
+) -> anyhow::Result<(Vec<SwitchTarget>, Vec<String>)> {
+    let mut out = Vec::new();
+    let mut unreadable = Vec::new();
+    for entry in devices(&discover(backend)) {
+        if matches!(entry.presence, Presence::Online(_)) && entry.details.is_none() {
+            unreadable.push(entry.name.clone());
+            continue;
+        }
+        let Some(host) = entry.details.as_ref().and_then(|d| d.host) else {
+            continue;
+        };
+        let mut ch = Channel::new(backend.open(&entry.address.interface)?);
+        let slots = Device::new(&mut ch, entry.address.index)
+            .host_slots()
+            .map_err(|err| {
+                // A device that just left for another computer: expected.
+                if err.is_device_away() {
+                    tracing::debug!(device = %entry.name, error = %err, "cannot read host slots");
+                } else {
+                    tracing::warn!(device = %entry.name, error = %err, "cannot read host slots");
+                }
+            })
+            .ok();
+        out.push(SwitchTarget { entry, host, slots });
+    }
+    Ok((out, unreadable))
+}
+
+/// Reads the channels of devices found by an earlier lookup again, without
+/// looking for devices: a few requests per device, fast enough to run when
+/// the pointer reaches the edge. Fails if any of them does not answer.
+fn reread_targets(
+    backend: &HidBackend,
+    entries: &[DeviceEntry],
+) -> anyhow::Result<Vec<SwitchTarget>> {
+    entries
+        .iter()
+        .map(|entry| {
+            let mut ch = Channel::new(backend.open(&entry.address.interface)?);
+            let mut dev = Device::new(&mut ch, entry.address.index);
+            let host = dev
+                .host_info()
+                .with_context(|| format!("cannot read {}", entry.name))?;
+            let slots = dev
+                .host_slots()
+                .with_context(|| format!("cannot read the channels of {}", entry.name))?;
+            Ok(SwitchTarget {
+                entry: entry.clone(),
+                host,
+                slots: Some(slots),
+            })
+        })
+        .collect()
+}
+
+fn candidates(targets: &[SwitchTarget]) -> Vec<SwitchCandidate<'_>> {
+    targets
+        .iter()
+        .map(|t| SwitchCandidate {
+            name: &t.entry.name,
+            host: t.host,
+            slots: t.slots.clone(),
+        })
+        .collect()
+}
+
+/// Sends Change Host for each validated move, stopping at the first
+/// failure (devices already switched stay switched: they no longer answer
+/// here, so they cannot be brought back from this computer).
+fn apply_moves(
+    backend: &HidBackend,
+    targets: &[SwitchTarget],
+    moves: &[Move<'_>],
+) -> anyhow::Result<()> {
+    for m in moves {
+        let e = &targets
+            .iter()
+            .find(|t| t.entry.name == m.name)
+            .expect("move comes from targets")
+            .entry;
+        let mut ch = Channel::new(backend.open(&e.address.interface)?);
+        Device::new(&mut ch, e.address.index)
+            .set_current_host(m.to)
+            .with_context(|| format!("cannot switch {}", e.name))?;
+        println!("{}: switched to channel {}", m.name, m.to + 1);
+    }
+    Ok(())
+}
+
 fn switch(channel: u8, dry_run: bool, yes: bool) -> anyhow::Result<()> {
     let backend = backend()?;
-    let entries: Vec<DeviceEntry> = devices(&discover(&backend))
-        .into_iter()
-        .filter(|e| e.details.as_ref().is_some_and(|d| d.host.is_some()))
-        .collect();
-
-    let mut candidates = Vec::new();
-    for e in &entries {
-        let host = e
-            .details
-            .as_ref()
-            .and_then(|d| d.host)
-            .expect("filtered above");
-        let mut ch = Channel::new(backend.open(&e.address.interface)?);
-        let slots = Device::new(&mut ch, e.address.index)
-            .host_slots()
-            .map_err(|err| tracing::warn!(device = %e.name, error = %err, "cannot read host slots"))
-            .ok();
-        candidates.push(SwitchCandidate {
-            name: &e.name,
-            host,
-            slots,
-        });
-    }
-
+    let targets = switch_targets(&backend)?;
+    let candidates = candidates(&targets);
     let moves = plan(&candidates, channel)?;
     if moves.is_empty() {
         println!("All devices are already on channel {channel}.");
@@ -347,18 +516,7 @@ fn switch(channel: u8, dry_run: bool, yes: bool) -> anyhow::Result<()> {
         println!("Cancelled.");
         return Ok(());
     }
-    for m in &moves {
-        let e = entries
-            .iter()
-            .find(|e| e.name == m.name)
-            .expect("move comes from entries");
-        let mut ch = Channel::new(backend.open(&e.address.interface)?);
-        Device::new(&mut ch, e.address.index)
-            .set_current_host(m.to)
-            .with_context(|| format!("cannot switch {}", e.name))?;
-        println!("{}: switched to channel {}", m.name, m.to + 1);
-    }
-    Ok(())
+    apply_moves(&backend, &targets, &moves)
 }
 
 fn confirm(channel: u8) -> anyhow::Result<bool> {
@@ -403,6 +561,7 @@ impl Notice {
 
 fn daemon(dry_run: bool) -> anyhow::Result<()> {
     let mut backend = backend()?;
+    let key_switches = flow_daemon::start(dry_run);
     let mut status = Notice::default();
     let mut refresh_error = Notice::default();
     loop {
@@ -421,7 +580,17 @@ fn daemon(dry_run: bool) -> anyhow::Result<()> {
             }
         } else {
             status.clear();
-            let err = watch(&mut followers, POLL_SLICE, print_event);
+            let err = watch(&mut followers, POLL_SLICE, |event| {
+                print_event(event);
+                // Flow sends the clipboard when the key leads to its peer.
+                if let Event::HostChange { device, target } = event {
+                    let _ = key_switches.send(flow_daemon::KeySwitch {
+                        device: device.clone(),
+                        target: *target,
+                        at: std::time::Instant::now(),
+                    });
+                }
+            });
             println!("Receiver lost ({err}); looking for it again.");
         }
         drop(followers);
@@ -684,6 +853,188 @@ fn unpair(selector: &str, yes: bool) -> anyhow::Result<()> {
         .with_context(|| format!("cannot unpair {}", entry.name))?;
     println!("Unpaired {} from receiver slot {slot}.", entry.name);
     Ok(())
+}
+
+#[cfg(unix)]
+fn desktop_info() -> anyhow::Result<()> {
+    use desktop::Pointer;
+    let mut pointer = desktop::qtile::Qtile::from_env()
+        .context("no supported desktop found (supported: Qtile)")?;
+    println!("Backend: {}", pointer.name()?);
+    for (i, s) in pointer.screens()?.iter().enumerate() {
+        println!(
+            "  screen {i}: {}x{} at ({}, {})",
+            s.width, s.height, s.x, s.y
+        );
+    }
+    let (x, y) = pointer.position()?;
+    println!("Pointer: ({x}, {y})");
+    // Never fatal: Flow works without the clipboard.
+    match clipboard_info() {
+        Ok(line) => println!("{line}"),
+        Err(e) => println!("Clipboard: unavailable ({e:#})"),
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn clipboard_info() -> anyhow::Result<String> {
+    use desktop::clipboard::{Clip, Clipboard, Tools};
+    let mut clip = Tools::from_env()?;
+    let types = clip.types()?;
+    let would_send = match clip.read()? {
+        Some(Clip::Text(t)) => format!("text ({} bytes)", t.len()),
+        Some(Clip::Png(p)) => format!("PNG image ({} bytes)", p.len()),
+        None => "nothing".into(),
+    };
+    Ok(format!(
+        "Clipboard: {}, offers [{}]; Flow would send {would_send}",
+        clip.name(),
+        types.join(", ")
+    ))
+}
+
+#[cfg(not(unix))]
+fn desktop_info() -> anyhow::Result<()> {
+    bail!("no desktop backend for this operating system yet")
+}
+
+fn flow_command(cmd: FlowCommand) -> anyhow::Result<()> {
+    use flow::config::{Config, Peer, config_dir, load_or_create_identity};
+    use flow::link::{hex, unhex};
+    use flow::peer;
+
+    let dir = config_dir()?;
+    let mut config = Config::load(&dir)?;
+    match cmd {
+        FlowCommand::Pair { address, side } => {
+            let keys = load_or_create_identity(&dir)?;
+            let pairing = match address {
+                Some(address) => {
+                    let target = peer::resolve(&address, config.port)?;
+                    println!("Connecting to {target}...");
+                    peer::pair_connect(target, &keys, config.port)?
+                }
+                None => {
+                    let listener = std::net::TcpListener::bind(("0.0.0.0", config.port))
+                        .with_context(|| format!("cannot listen on port {}", config.port))?;
+                    match local_ip() {
+                        Some(ip) => println!(
+                            "Waiting on port {}. On the other computer run: boltline flow pair {ip}",
+                            config.port
+                        ),
+                        None => println!("Waiting on port {}.", config.port),
+                    }
+                    peer::pair_accept(&listener, &keys, config.port)?
+                }
+            };
+            println!("Connected to {}.", pairing.address);
+            println!("Pairing code: {}", pairing.code);
+            if config.peer.is_some() {
+                println!("This replaces the computer paired before.");
+            }
+            if !confirm_yes("Type 'yes' if the other computer shows the same code: ")? {
+                println!("Cancelled. Nothing was saved.");
+                return Ok(());
+            }
+            config.peer = Some(Peer {
+                address: pairing.address.to_string(),
+                key: hex(&pairing.key),
+                side: side.map(Into::into),
+            });
+            config.save(&dir)?;
+            println!("Paired. Saved in {}.", dir.join("flow.toml").display());
+            Ok(())
+        }
+        FlowCommand::Serve => {
+            let peer_cfg = config
+                .peer
+                .context("no paired computer: run `boltline flow pair` first")?;
+            let pinned = unhex(&peer_cfg.key).context("invalid peer key in flow.toml")?;
+            let keys = load_or_create_identity(&dir)?;
+            let listener = std::net::TcpListener::bind(("0.0.0.0", config.port))
+                .with_context(|| format!("cannot listen on port {}", config.port))?;
+            println!("Answering {} on port {}.", peer_cfg.address, config.port);
+            for stream in listener.incoming() {
+                let stream = match stream {
+                    Ok(stream) => stream,
+                    Err(e) => {
+                        println!("Could not accept a connection: {e}");
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                        continue;
+                    }
+                };
+                let from = stream.peer_addr().ok();
+                match peer::serve_one(stream, &keys, &pinned, config.port) {
+                    Ok(()) => {
+                        println!("Checked by {}.", from.map_or("?".into(), |a| a.to_string()))
+                    }
+                    Err(e) => println!(
+                        "Refused {}: {e}",
+                        from.map_or("?".into(), |a| a.to_string())
+                    ),
+                }
+            }
+            Ok(())
+        }
+        FlowCommand::Side { side } => {
+            let peer_cfg = config
+                .peer
+                .as_mut()
+                .context("no paired computer: run `boltline flow pair` first")?;
+            peer_cfg.side = Some(side.into());
+            config.save(&dir)?;
+            println!(
+                "The paired computer is now on the {} side. Saved in {}.",
+                format!("{side:?}").to_lowercase(),
+                dir.join("flow.toml").display()
+            );
+            Ok(())
+        }
+        FlowCommand::Clipboard { state } => {
+            let path = dir.join("flow.toml");
+            match state {
+                None => println!(
+                    "Clipboard sharing: {}.",
+                    if config.clipboard { "on" } else { "off" }
+                ),
+                Some(state) => {
+                    config.clipboard = state == OnOff::On;
+                    config.save(&dir)?;
+                    println!(
+                        "Clipboard sharing is now {}. Saved in {}.",
+                        if config.clipboard { "on" } else { "off" },
+                        path.display()
+                    );
+                }
+            }
+            Ok(())
+        }
+        FlowCommand::Ping => {
+            let peer_cfg = config
+                .peer
+                .context("no paired computer: run `boltline flow pair` first")?;
+            let pinned = unhex(&peer_cfg.key).context("invalid peer key in flow.toml")?;
+            let target = peer::resolve(&peer_cfg.address, config.port)?;
+            let keys = load_or_create_identity(&dir)?;
+            let rtt = peer::ping(target, &keys, &pinned, config.port)
+                .with_context(|| format!("{} does not answer", peer_cfg.address))?;
+            println!(
+                "{} answers ({:.1} ms).",
+                peer_cfg.address,
+                rtt.as_secs_f64() * 1000.0
+            );
+            Ok(())
+        }
+    }
+}
+
+/// This computer's address on the local network, as seen by the routing
+/// table (no packet is sent).
+fn local_ip() -> Option<std::net::IpAddr> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("192.0.2.1:9").ok()?;
+    socket.local_addr().ok().map(|a| a.ip())
 }
 
 fn confirm_yes(prompt: &str) -> anyhow::Result<bool> {

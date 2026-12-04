@@ -6,13 +6,11 @@
 
 use crate::channel::Channel;
 use crate::error::{Error, Hidpp10ErrorCode, ProtocolError};
-use crate::message::{Message, RECEIVER_INDEX, ReportKind};
+use crate::message::{Message, READ_LONG_REGISTER, RECEIVER_INDEX, REG_RECEIVER_INFO, ReportKind};
 use crate::transport::Transport;
 
 const READ_SHORT_REGISTER: u8 = 0x81;
-const READ_LONG_REGISTER: u8 = 0x83;
 const REG_CONNECTION_STATE: u8 = 0x02;
-const REG_RECEIVER_INFO: u8 = 0xB5;
 const BOLT_PAIRING_INFO: u8 = 0x50;
 const BOLT_DEVICE_NAME: u8 = 0x60;
 
