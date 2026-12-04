@@ -56,7 +56,14 @@ current receiver), all devices or none.
 ### Order of a hand-over
 
 1. Pointer at the armed edge; the peer is connected (a message within 3 s).
-2. Plan the moves for all connected devices; any refusal stops here.
+2. Read the channels of the devices again and plan the moves for all of
+   them; any refusal stops here. Looking for devices takes seconds, so the
+   daemon does it every 10 s in the background and, at the edge, only reads
+   the channels of the devices that lookup found (about 0.4 s for two Bolt
+   devices). If one of them does not answer, it falls back to a full lookup.
+   The background lookup only adds devices to that list (a device asleep
+   during it is still read at the edge); a full lookup at the edge replaces
+   it. A device connected in the last 10 s may not be in the list yet.
 3. Send `Enter { id, position }`; the peer places its pointer and answers
    `Entered { id }`. Without that answer within 1 s, nothing is switched.
    A daemon in `--dry-run` only prints where the pointer would go and does

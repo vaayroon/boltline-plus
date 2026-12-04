@@ -402,6 +402,33 @@ fn switch_targets_checked(
     Ok((out, unreadable))
 }
 
+/// Reads the channels of devices found by an earlier lookup again, without
+/// looking for devices: a few requests per device, fast enough to run when
+/// the pointer reaches the edge. Fails if any of them does not answer.
+fn reread_targets(
+    backend: &HidBackend,
+    entries: &[DeviceEntry],
+) -> anyhow::Result<Vec<SwitchTarget>> {
+    entries
+        .iter()
+        .map(|entry| {
+            let mut ch = Channel::new(backend.open(&entry.address.interface)?);
+            let mut dev = Device::new(&mut ch, entry.address.index);
+            let host = dev
+                .host_info()
+                .with_context(|| format!("cannot read {}", entry.name))?;
+            let slots = dev
+                .host_slots()
+                .with_context(|| format!("cannot read the channels of {}", entry.name))?;
+            Ok(SwitchTarget {
+                entry: entry.clone(),
+                host,
+                slots: Some(slots),
+            })
+        })
+        .collect()
+}
+
 fn candidates(targets: &[SwitchTarget]) -> Vec<SwitchCandidate<'_>> {
     targets
         .iter()

@@ -3,6 +3,7 @@
 //! mouse move there with Change Host (see `docs/flow.md`).
 
 use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -13,10 +14,14 @@ use flow::link::unhex;
 use flow::message::Route;
 use flow::peer;
 use flow::session::{Event, Local, Session, SessionConfig};
+use hidpp::discovery::DeviceEntry;
 use hidpp::switch::{current_receiver, plan_to_peer};
 use hidpp::transport::hidapi::HidBackend;
 
-use crate::{Notice, apply_moves, candidates, switch_targets, switch_targets_checked};
+use crate::{
+    Notice, SwitchTarget, apply_moves, candidates, reread_targets, switch_targets,
+    switch_targets_checked,
+};
 
 /// How often the pointer position is read.
 const POLL: Duration = Duration::from_millis(15);
@@ -51,8 +56,8 @@ pub fn start(dry_run: bool) {
         let mut problem = Notice::default();
         loop {
             match prepare() {
-                Ok(Some((session, events, side, own))) => {
-                    return run(&session, &events, side, own, dry_run);
+                Ok(Some((session, events, side, own, known))) => {
+                    return run(&session, &events, side, own, known, dry_run);
                 }
                 Ok(None) => return,
                 Err(e) => {
@@ -66,7 +71,12 @@ pub fn start(dry_run: bool) {
     });
 }
 
-type Prepared = (Session, Receiver<Event>, Edge, Local);
+type Prepared = (Session, Receiver<Event>, Edge, Local, Known);
+
+/// Easy-Switch devices seen connected here by the last lookup that found
+/// any. Read again at the edge instead of looking for devices, which takes
+/// seconds.
+type Known = Arc<Mutex<Vec<DeviceEntry>>>;
 
 fn prepare() -> anyhow::Result<Option<Prepared>> {
     let dir = config_dir()?;
@@ -86,9 +96,12 @@ fn prepare() -> anyhow::Result<Option<Prepared>> {
     let peer_address = peer::resolve(&peer_cfg.address, config.port)?;
     let listener = std::net::TcpListener::bind(("0.0.0.0", config.port))
         .with_context(|| format!("cannot listen on port {}", config.port))?;
-    let own = HidBackend::new()
-        .map(|b| local_info(&b))
+    let targets = HidBackend::new()
+        .map_err(anyhow::Error::from)
+        .and_then(|b| switch_targets(&b))
         .unwrap_or_default();
+    let own = local_info(&targets);
+    let known = Arc::new(Mutex::new(entries(&targets)));
     let (session, events) = Session::start(
         listener,
         SessionConfig {
@@ -105,17 +118,14 @@ fn prepare() -> anyhow::Result<Option<Prepared>> {
         peer_cfg.address,
         format!("{side:?}").to_lowercase()
     );
-    Ok(Some((session, events, edge_of(side), own)))
+    Ok(Some((session, events, edge_of(side), own, known)))
 }
 
 /// Receivers this computer's connected devices use now, and the channel
 /// each of them uses to reach this computer.
-fn local_info(backend: &HidBackend) -> Local {
-    let Ok(targets) = switch_targets(backend) else {
-        return Local::default();
-    };
+fn local_info(targets: &[SwitchTarget]) -> Local {
     let mut out = Local::default();
-    for c in candidates(&targets) {
+    for c in candidates(targets) {
         if let Some(r) = current_receiver(&c) {
             if !out.receivers.contains(&r) {
                 out.receivers.push(r);
@@ -127,6 +137,25 @@ fn local_info(backend: &HidBackend) -> Local {
         });
     }
     out
+}
+
+/// Adds the items of `found` missing from `known` (by `key`) and refreshes
+/// the others.
+fn merge<T, K: PartialEq>(known: &mut Vec<T>, found: Vec<T>, key: impl Fn(&T) -> K) {
+    for item in found {
+        match known.iter_mut().find(|k| key(k) == key(&item)) {
+            Some(slot) => *slot = item,
+            None => known.push(item),
+        }
+    }
+}
+
+fn address_key(e: &DeviceEntry) -> (String, u8, String) {
+    (e.address.interface.path(), e.address.index, e.name.clone())
+}
+
+fn entries(targets: &[SwitchTarget]) -> Vec<DeviceEntry> {
+    targets.iter().map(|t| t.entry.clone()).collect()
 }
 
 #[cfg(unix)]
@@ -148,17 +177,26 @@ struct State {
     dry_run: bool,
     screens: Vec<Screen>,
     screens_at: Instant,
+    known: Known,
     /// False right after a switch or an entry, until the pointer moves away
     /// from the edge: one crossing gives one switch.
     armed: bool,
 }
 
-fn run(session: &Session, events: &Receiver<Event>, edge: Edge, own: Local, dry_run: bool) {
+fn run(
+    session: &Session,
+    events: &Receiver<Event>,
+    edge: Edge,
+    own: Local,
+    known: Known,
+    dry_run: bool,
+) {
     // Looking devices up takes seconds (HID timeouts on devices that are
     // away): never on the thread that watches the pointer and answers
     // entries, or the answers come too late.
     let s = session.clone();
-    std::thread::spawn(move || refresh_loop(&s, own));
+    let k = known.clone();
+    std::thread::spawn(move || refresh_loop(&s, own, &k));
     let mut desktop_problem = Notice::default();
     loop {
         let mut pointer = match open_desktop() {
@@ -183,6 +221,7 @@ fn run(session: &Session, events: &Receiver<Event>, edge: Edge, own: Local, dry_
             dry_run,
             screens: Vec::new(),
             screens_at: Instant::now() - SCREENS_EVERY,
+            known: known.clone(),
             armed: true,
         });
         loop {
@@ -198,13 +237,23 @@ fn run(session: &Session, events: &Receiver<Event>, edge: Edge, own: Local, dry_
 /// Looks up this computer's receivers and routes again from time to time
 /// and tells the peer when they changed. Devices away on the other computer
 /// report nothing: the last known lists are kept.
-fn refresh_loop(session: &Session, mut own: Local) {
+fn refresh_loop(session: &Session, mut own: Local, known: &Known) {
     loop {
         std::thread::sleep(RECEIVERS_EVERY);
         let Ok(backend) = HidBackend::new() else {
             continue;
         };
-        let found = local_info(&backend);
+        let Ok(targets) = switch_targets(&backend) else {
+            continue;
+        };
+        // Added, never dropped here: a device asleep during this lookup is
+        // still read at the edge. A full lookup at the edge replaces the list.
+        merge(
+            &mut known.lock().expect("known devices lock"),
+            entries(&targets),
+            address_key,
+        );
+        let found = local_info(&targets);
         if !found.routes.is_empty() && found != own {
             own = found.clone();
             session.set_own(found);
@@ -308,13 +357,28 @@ fn cross(session: &Session, st: &State, position: u16) -> anyhow::Result<()> {
     if !session.is_connected() {
         anyhow::bail!("the other computer is not connected");
     }
+    let started = Instant::now();
     let backend = HidBackend::new()?;
-    let (targets, unreadable) = switch_targets_checked(&backend)?;
-    if !unreadable.is_empty() {
-        // All devices or none: a device that cannot be read now could be
-        // left behind.
-        anyhow::bail!("cannot read {} right now", unreadable.join(", "));
-    }
+    let known = st.known.lock().expect("known devices lock").clone();
+    // Fast path: read the channels of the devices seen here again. If one
+    // of them does not answer, fall back to a full lookup.
+    let targets = match reread_targets(&backend, &known) {
+        Ok(t) if !t.is_empty() => t,
+        quick => {
+            if let Err(e) = quick {
+                tracing::debug!(error = %e, "flow: known devices not readable, full lookup");
+            }
+            let (targets, unreadable) = switch_targets_checked(&backend)?;
+            if !unreadable.is_empty() {
+                // All devices or none: a device that cannot be read now
+                // could be left behind.
+                anyhow::bail!("cannot read {} right now", unreadable.join(", "));
+            }
+            *st.known.lock().expect("known devices lock") = entries(&targets);
+            targets
+        }
+    };
+    tracing::debug!(elapsed = ?started.elapsed(), "flow: devices read");
     let candidates = candidates(&targets);
     let routes: Vec<(String, u8)> = session
         .peer_routes()
@@ -410,11 +474,22 @@ mod tests {
             dry_run,
             screens: fake.screens().unwrap(),
             screens_at: Instant::now(),
+            known: Known::default(),
             armed: true,
         });
         drain(&session, &events, Some(&mut fake), &mut state);
         session.stop();
         fake.warps
+    }
+
+    #[test]
+    fn background_lookups_add_devices_and_never_drop_them() {
+        let mut known = vec![("kbd", 1), ("mouse", 1)];
+        // The keyboard is asleep: only the mouse is found, with new data.
+        merge(&mut known, vec![("mouse", 2)], |d| d.0);
+        assert_eq!(known, vec![("kbd", 1), ("mouse", 2)]);
+        merge(&mut known, vec![("pen", 1)], |d| d.0);
+        assert_eq!(known, vec![("kbd", 1), ("mouse", 2), ("pen", 1)]);
     }
 
     /// Verifier probe (B1): a dry run never moves the pointer.
@@ -470,6 +545,7 @@ mod tests {
             dry_run: true,
             screens: fake.screens().unwrap(),
             screens_at: Instant::now(),
+            known: Known::default(),
             armed: true,
         });
         let deadline = Instant::now() + Duration::from_secs(2);
