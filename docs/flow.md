@@ -104,8 +104,14 @@ its own clipboard, so it is ready to paste once the devices arrive.
   needs those variables, like the pointer backend. Each tool run is limited
   to 3 s.
 - Content both computers already have (the last one sent or received) is
-  not sent again. Only a hand-over through the edge sends the clipboard;
-  switching with the Easy-Switch key sends nothing.
+  not sent again.
+- The keyboard's Easy-Switch key also sends it, when the new channel leads
+  to the paired computer: the channel the peer reported for that device
+  (names compared ignoring case), or, if the peer did not report that
+  device, the channel all its reported devices use. The keyboard announces
+  the switch as it leaves; the mouse's channel button announces nothing, so
+  it sends nothing. A switch older than 2 s when Flow sees it (Flow not
+  running yet) is dropped.
 - One content is sent at a time; the clipboard never delays the hand-over
   (it runs in its own thread, after the switch).
 - `--dry-run` sends nothing (it never hands over) and prints what it would

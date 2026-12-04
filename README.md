@@ -14,8 +14,8 @@ Linux, written in Rust. Windows support is planned.
   the outer screen edge facing the other computer, and that computer's
   daemon answers, the keyboard and mouse switch to it and its pointer comes
   in at the same height (Qtile only for now). The copied text or PNG image
-  goes with the pointer and is ready to paste there (needs `wl-clipboard` on
-  Wayland or `xclip` on X11). `--dry-run` prints instead.
+  goes with the pointer (or with the keyboard's Easy-Switch key) and is
+  ready to paste there (needs `wl-clipboard` on Wayland or `xclip` on X11). `--dry-run` prints instead.
 - `boltline pair`: pair a device in pairing mode with the Bolt receiver
   (select the Easy-Switch channel and hold its key until the light blinks
   fast; asks before pairing and shows the passkey to type or click).

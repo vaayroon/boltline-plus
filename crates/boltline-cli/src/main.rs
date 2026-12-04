@@ -66,7 +66,9 @@ enum Command {
     ///
     /// With a paired computer (`boltline flow pair`, `boltline flow side`),
     /// also Flow: at the screen edge facing that computer, keyboard and
-    /// mouse switch to it when its daemon answers (see docs/flow.md).
+    /// mouse switch to it when its daemon answers, and the clipboard goes
+    /// with them (also when the keyboard's Easy-Switch key leads there; see
+    /// docs/flow.md).
     Daemon {
         /// Report what would be switched without switching.
         #[arg(long)]
@@ -559,7 +561,7 @@ impl Notice {
 
 fn daemon(dry_run: bool) -> anyhow::Result<()> {
     let mut backend = backend()?;
-    flow_daemon::start(dry_run);
+    let key_switches = flow_daemon::start(dry_run);
     let mut status = Notice::default();
     let mut refresh_error = Notice::default();
     loop {
@@ -578,7 +580,17 @@ fn daemon(dry_run: bool) -> anyhow::Result<()> {
             }
         } else {
             status.clear();
-            let err = watch(&mut followers, POLL_SLICE, print_event);
+            let err = watch(&mut followers, POLL_SLICE, |event| {
+                print_event(event);
+                // Flow sends the clipboard when the key leads to its peer.
+                if let Event::HostChange { device, target } = event {
+                    let _ = key_switches.send(flow_daemon::KeySwitch {
+                        device: device.clone(),
+                        target: *target,
+                        at: std::time::Instant::now(),
+                    });
+                }
+            });
             println!("Receiver lost ({err}); looking for it again.");
         }
         drop(followers);

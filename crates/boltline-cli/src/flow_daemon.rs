@@ -45,19 +45,75 @@ fn edge_of(side: Side) -> Edge {
     }
 }
 
+/// A device's own Easy-Switch key moved it to channel `target` (0-based),
+/// as the Easy-Switch follower saw it.
+pub struct KeySwitch {
+    pub device: String,
+    pub target: u8,
+    pub at: Instant,
+}
+
+/// Older key switches are dropped (Flow was not running yet, for example).
+const KEY_SWITCH_FRESH: Duration = Duration::from_secs(2);
+
+/// Whether channel `target` (0-based) of `device` leads to the paired
+/// computer: the channel the peer reported for that device (names compared
+/// ignoring case: receivers and devices spell them differently), or, when no
+/// name matches, the channel every reported route uses.
+fn leads_to_peer(device: &str, target: u8, routes: &[Route]) -> bool {
+    let channel = target.saturating_add(1);
+    if let Some(r) = routes
+        .iter()
+        .find(|r| r.device.eq_ignore_ascii_case(device))
+    {
+        return r.channel == channel;
+    }
+    !routes.is_empty() && routes.iter().all(|r| r.channel == channel)
+}
+
+/// Sends the clipboard when a device's Easy-Switch key moved it to the
+/// paired computer, as a hand-over at the edge does.
+fn key_switches(session: &Session, switches: &Receiver<KeySwitch>, clip: &ClipCtx) {
+    while let Ok(s) = switches.try_recv() {
+        if s.at.elapsed() > KEY_SWITCH_FRESH || !session.is_connected() {
+            continue;
+        }
+        if !leads_to_peer(&s.device, s.target, &session.peer_routes()) {
+            tracing::debug!(
+                device = s.device,
+                target = s.target,
+                "flow: key switch elsewhere"
+            );
+            continue;
+        }
+        if clip.dry_run {
+            println!(
+                "Flow: clipboard would be sent ({} switched with its key) [dry run].",
+                s.device
+            );
+            continue;
+        }
+        #[cfg(unix)]
+        crate::flow_clip::send_in_background(session.clone(), clip.synced.clone());
+    }
+}
+
 /// Wait before trying to start Flow again after a problem.
 const START_RETRY: Duration = Duration::from_secs(10);
 
 /// Starts Flow in a background thread when a computer is paired. Problems
 /// (port in use, address not resolving) are printed once and retried; they
 /// never stop the Easy-Switch part of the daemon.
-pub fn start(dry_run: bool) {
+///
+/// Returns where the Easy-Switch follower reports key switches.
+pub fn start(dry_run: bool) -> std::sync::mpsc::Sender<KeySwitch> {
+    let (tx, switches) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut problem = Notice::default();
         loop {
             match prepare() {
                 Ok(Some((session, events, side, own, known))) => {
-                    return run(&session, &events, side, own, known, dry_run);
+                    return run(&session, &events, &switches, side, own, known, dry_run);
                 }
                 Ok(None) => return,
                 Err(e) => {
@@ -69,6 +125,7 @@ pub fn start(dry_run: bool) {
             std::thread::sleep(START_RETRY);
         }
     });
+    tx
 }
 
 type Prepared = (Session, Receiver<Event>, Edge, Local, Known);
@@ -186,6 +243,7 @@ struct State {
 fn run(
     session: &Session,
     events: &Receiver<Event>,
+    switches: &Receiver<KeySwitch>,
     edge: Edge,
     own: Local,
     known: Known,
@@ -211,6 +269,7 @@ fn run(
                     println!("Flow: waiting for the desktop ({m}).");
                 }
                 drain(session, events, None, &mut None, &clip);
+                key_switches(session, switches, &clip);
                 std::thread::sleep(DESKTOP_RETRY);
                 continue;
             }
@@ -230,7 +289,9 @@ fn run(
             armed: true,
         });
         loop {
-            if let Err(e) = step(session, events, pointer.as_mut(), &mut state, &clip) {
+            if let Err(e) = step(session, events, pointer.as_mut(), &mut state, &clip)
+                .map(|()| key_switches(session, switches, &clip))
+            {
                 println!("Flow: desktop lost ({e}); looking for it again.");
                 break;
             }
@@ -625,5 +686,28 @@ mod tests {
             flow::message::CLIP_TEXT.into(),
             b"hola".to_vec()
         ));
+    }
+
+    fn route(device: &str, channel: u8) -> Route {
+        Route {
+            device: device.into(),
+            channel,
+        }
+    }
+
+    #[test]
+    fn key_switch_leads_to_peer_by_the_reported_channel() {
+        let routes = [route("MX Keys S", 2), route("MX Master 3S", 2)];
+        // Channel 2 (target 1), name spelled as the receiver does.
+        assert!(leads_to_peer("MX KEYS S", 1, &routes));
+        // Channel 3 goes elsewhere, even if it names the same receiver.
+        assert!(!leads_to_peer("MX KEYS S", 2, &routes));
+        // A name the peer did not report: all routes agree on channel 2.
+        assert!(leads_to_peer("Other keyboard", 1, &routes));
+        let mixed = [route("A", 2), route("B", 3)];
+        assert!(!leads_to_peer("C", 1, &mixed));
+        assert!(leads_to_peer("b", 2, &mixed));
+        // Nothing reported yet: never send.
+        assert!(!leads_to_peer("MX Keys S", 1, &[]));
     }
 }
