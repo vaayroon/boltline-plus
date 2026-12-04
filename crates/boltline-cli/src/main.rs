@@ -393,9 +393,14 @@ fn switch_targets_checked(
         let mut ch = Channel::new(backend.open(&entry.address.interface)?);
         let slots = Device::new(&mut ch, entry.address.index)
             .host_slots()
-            .map_err(
-                |err| tracing::warn!(device = %entry.name, error = %err, "cannot read host slots"),
-            )
+            .map_err(|err| {
+                // A device that just left for another computer: expected.
+                if err.is_device_away() {
+                    tracing::debug!(device = %entry.name, error = %err, "cannot read host slots");
+                } else {
+                    tracing::warn!(device = %entry.name, error = %err, "cannot read host slots");
+                }
+            })
             .ok();
         out.push(SwitchTarget { entry, host, slots });
     }

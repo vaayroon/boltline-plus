@@ -104,6 +104,15 @@ Real replies:
 Bytes 8..12 are not decoded yet. An empty slot answers with HID++ 1.0 error
 `UnknownDevice` (`0x08`).
 
+**Several readers at once.** hidraw gives every reply to every program (and
+thread) that has the receiver open. Successful `0xB5` replies echo the
+sub-register, so a reply for another page is ignored. The error reply for
+an empty slot (`8F 83 B5 08`) does not say which page it answers: two
+lookups at once made each other miss devices (seen on PC1 with two threads:
+1 of 2 devices found in about half the runs). The library runs one lookup
+at a time per process; another program reading at the same moment can still
+collide (for example `boltline list` while the daemon looks up).
+
 **Device name**: sub-register `0x60 + slot`, second request byte = chunk
 number starting at 1.
 
