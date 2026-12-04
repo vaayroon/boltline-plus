@@ -19,7 +19,7 @@ Linux, written in Rust. Windows support is planned.
   fast; asks before pairing and shows the passkey to type or click).
 - `boltline unpair <device>`: remove a device from its Bolt receiver (asks
   first).
-- `boltline desktop`: desktop backend, screens and pointer position
+- `boltline desktop`: desktop backend, screens, pointer position and what the clipboard offers (needs `wl-clipboard` on Wayland or `xclip` on X11)
   (read-only; groundwork for Flow; supported: Qtile on X11 and Wayland).
 - `boltline flow pair [address] [--side left|right|top|bottom]`: pair with
   the other computer once, comparing a 6-digit code on both screens;

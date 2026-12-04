@@ -3,8 +3,11 @@
 //!
 //! Each desktop or operating system gets its own [`Pointer`] backend behind
 //! `cfg`. The first backend talks to the Qtile window manager, which offers
-//! the same commands on X11 and Wayland.
+//! the same commands on X11 and Wayland. [`clipboard`] reads and writes
+//! the clipboard (text and PNG images) for Flow.
 
+#[cfg(unix)]
+pub mod clipboard;
 pub mod edge;
 #[cfg(unix)]
 pub mod qtile;

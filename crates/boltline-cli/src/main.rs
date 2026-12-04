@@ -84,9 +84,12 @@ enum Command {
     /// Link with the other computer for Flow (pairing and checks).
     #[command(subcommand)]
     Flow(FlowCommand),
-    /// Show the desktop backend, the screens and the pointer position.
+    /// Show the desktop backend, the screens, the pointer position and what
+    /// the clipboard offers.
     ///
-    /// Read-only. Supported desktops: Qtile (X11 and Wayland).
+    /// Read-only (the clipboard content is not printed). Supported desktops:
+    /// Qtile (X11 and Wayland); clipboard through wl-clipboard (Wayland) or
+    /// xclip (X11).
     Desktop,
     /// Remove a device from its Bolt receiver.
     ///
@@ -836,7 +839,29 @@ fn desktop_info() -> anyhow::Result<()> {
     }
     let (x, y) = pointer.position()?;
     println!("Pointer: ({x}, {y})");
+    // Never fatal: Flow works without the clipboard.
+    match clipboard_info() {
+        Ok(line) => println!("{line}"),
+        Err(e) => println!("Clipboard: unavailable ({e:#})"),
+    }
     Ok(())
+}
+
+#[cfg(unix)]
+fn clipboard_info() -> anyhow::Result<String> {
+    use desktop::clipboard::{Clip, Clipboard, Tools};
+    let mut clip = Tools::from_env()?;
+    let types = clip.types()?;
+    let would_send = match clip.read()? {
+        Some(Clip::Text(t)) => format!("text ({} bytes)", t.len()),
+        Some(Clip::Png(p)) => format!("PNG image ({} bytes)", p.len()),
+        None => "nothing".into(),
+    };
+    Ok(format!(
+        "Clipboard: {}, offers [{}]; Flow would send {would_send}",
+        clip.name(),
+        types.join(", ")
+    ))
 }
 
 #[cfg(not(unix))]
