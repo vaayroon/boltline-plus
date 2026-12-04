@@ -178,6 +178,8 @@ struct State {
     screens: Vec<Screen>,
     screens_at: Instant,
     known: Known,
+    #[cfg(unix)]
+    synced: crate::flow_clip::Synced,
     /// False right after a switch or an entry, until the pointer moves away
     /// from the edge: one crossing gives one switch.
     armed: bool,
@@ -197,6 +199,9 @@ fn run(
     let s = session.clone();
     let k = known.clone();
     std::thread::spawn(move || refresh_loop(&s, own, &k));
+    // Survives a lost desktop: what both computers have in their clipboard.
+    #[cfg(unix)]
+    let synced = crate::flow_clip::Synced::default();
     let mut desktop_problem = Notice::default();
     loop {
         let mut pointer = match open_desktop() {
@@ -222,6 +227,8 @@ fn run(
             screens: Vec::new(),
             screens_at: Instant::now() - SCREENS_EVERY,
             known: known.clone(),
+            #[cfg(unix)]
+            synced: synced.clone(),
             armed: true,
         });
         loop {
@@ -273,9 +280,7 @@ fn drain(
             Event::Connected { address } => println!("Flow: connected to {address}."),
             Event::Disconnected { reason } => println!("Flow: disconnected ({reason})."),
             Event::PeerReceivers(list) => tracing::debug!(?list, "flow: peer receivers"),
-            Event::Clipboard { mime, data } => {
-                tracing::debug!(mime, len = data.len(), "flow: clipboard not handled yet");
-            }
+            Event::Clipboard { mime, data } => received_clipboard(state.as_ref(), mime, data),
             Event::Enter {
                 id,
                 position,
@@ -352,7 +357,33 @@ fn step(
             pointer.warp(x, y)?;
         }
     }
+    if !st.dry_run {
+        // The clipboard goes with the pointer.
+        #[cfg(unix)]
+        crate::flow_clip::send_in_background(session.clone(), st.synced.clone());
+    }
     Ok(())
+}
+
+/// Clipboard content from the peer: written here, except in a dry run.
+fn received_clipboard(state: Option<&State>, mime: String, data: Vec<u8>) {
+    #[cfg(unix)]
+    {
+        // Without a desktop yet there is no state: write anyway, the
+        // clipboard tools only need the session's display variables.
+        let dry_run = state.is_some_and(|st| st.dry_run);
+        if dry_run {
+            println!("{}", crate::flow_clip::dry_run_note(&mime, data.len()));
+            return;
+        }
+        let synced = state.map(|st| st.synced.clone()).unwrap_or_default();
+        crate::flow_clip::write_in_background(synced, mime, data);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = state;
+        tracing::debug!(mime, len = data.len(), "flow: no clipboard backend here");
+    }
 }
 
 /// The pointer reached the edge: check everything, then hand over.
@@ -478,6 +509,8 @@ mod tests {
             screens: fake.screens().unwrap(),
             screens_at: Instant::now(),
             known: Known::default(),
+            #[cfg(unix)]
+            synced: Default::default(),
             armed: true,
         });
         drain(&session, &events, Some(&mut fake), &mut state);
@@ -549,6 +582,8 @@ mod tests {
             screens: fake.screens().unwrap(),
             screens_at: Instant::now(),
             known: Known::default(),
+            #[cfg(unix)]
+            synced: Default::default(),
             armed: true,
         });
         let deadline = Instant::now() + Duration::from_secs(2);

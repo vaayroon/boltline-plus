@@ -4,7 +4,7 @@ use std::sync::Mutex;
 
 use crate::channel::Channel;
 use crate::device::{Battery, Device, HostInfo, Presence, ping};
-use crate::error::Error;
+use crate::error::{Error, ProtocolError};
 use crate::message::RECEIVER_INDEX;
 use crate::receiver::{MAX_SLOTS, PairedDevice, Receiver, ReceiverKind};
 use crate::transport::hidapi::{Bus, HidBackend, InterfaceInfo};
@@ -152,10 +152,10 @@ pub fn discover(backend: &HidBackend) -> Vec<Node> {
         .filter_map(|info| match probe(backend, info.clone()) {
             Ok(node) => Some(node),
             Err(e) => {
-                // An HID++ error reply means something answered that is not
+                // An HID++ 1.0 error reply means something answered that is not
                 // a receiver or device we handle (e.g. a gaming receiver):
                 // normal, and repeated at every lookup.
-                if matches!(e, Error::Protocol(_)) {
+                if matches!(e, Error::Protocol(ProtocolError::Hidpp10 { .. })) {
                     tracing::debug!(path = %info.path(), error = %e, "skipping interface");
                 } else {
                     tracing::warn!(path = %info.path(), error = %e, "skipping interface");

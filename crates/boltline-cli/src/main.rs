@@ -13,6 +13,8 @@ use hidpp::transport::hidapi::{HidBackend, HidapiTransport};
 use hidpp::{Channel, RECEIVER_INDEX};
 use tracing_subscriber::EnvFilter;
 
+#[cfg(unix)]
+mod flow_clip;
 mod flow_daemon;
 
 #[derive(Debug, Parser)]

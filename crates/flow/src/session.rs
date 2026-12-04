@@ -177,6 +177,7 @@ struct Shared {
     entered: Mutex<Option<(u32, Sender<()>)>>,
     next_enter: AtomicU32,
     next_clip: AtomicU32,
+    clip_send: Mutex<()>,
     handshakes: AtomicUsize,
     stopped: AtomicBool,
 }
@@ -216,6 +217,7 @@ impl Session {
             entered: Mutex::new(None),
             next_enter: AtomicU32::new(1),
             next_clip: AtomicU32::new(1),
+            clip_send: Mutex::new(()),
             handshakes: AtomicUsize::new(0),
             stopped: AtomicBool::new(false),
         });
@@ -299,6 +301,9 @@ impl Session {
                 data.len()
             )));
         }
+        // One content at a time: the peer rebuilds one at a time, and parts
+        // of two contents mixed would drop both.
+        let _one_at_a_time = lock(&self.shared.clip_send);
         let id = self.shared.next_clip.fetch_add(1, Ordering::SeqCst);
         let total = u32::try_from(data.len()).expect("within the limit");
         for (i, part) in data.chunks(CLIP_CHUNK).enumerate() {
@@ -844,6 +849,42 @@ mod tests {
                 mime: CLIP_TEXT.into(),
                 data: b"hola".to_vec()
             }
+        );
+        p.a.0.stop();
+        p.b.0.stop();
+    }
+
+    /// Review R3/R4: two sends at once must not mix their parts.
+    #[test]
+    fn overlapping_clipboard_sends_both_arrive_whole() {
+        let p = start_pair(vec![], vec![]);
+        next(&p.a.1);
+        next(&p.b.1);
+        let first = vec![1u8; 150_000];
+        let second = vec![2u8; 150_000];
+        let (a1, a2) = (p.a.0.clone(), p.a.0.clone());
+        let (f, s) = (first.clone(), second.clone());
+        let t1 = thread::spawn(move || a1.send_clipboard(CLIP_PNG, &f));
+        let t2 = thread::spawn(move || a2.send_clipboard(CLIP_PNG, &s));
+        t1.join().unwrap().unwrap();
+        t2.join().unwrap().unwrap();
+        let mut got = vec![next(&p.b.1), next(&p.b.1)];
+        got.sort_by_key(|e| match e {
+            Event::Clipboard { data, .. } => data[0],
+            _ => 0,
+        });
+        assert_eq!(
+            got,
+            vec![
+                Event::Clipboard {
+                    mime: CLIP_PNG.into(),
+                    data: first
+                },
+                Event::Clipboard {
+                    mime: CLIP_PNG.into(),
+                    data: second
+                },
+            ]
         );
         p.a.0.stop();
         p.b.0.stop();

@@ -17,7 +17,7 @@ before implementation (see `odd/tasks/flow.md`).
    switches keyboard and mouse with Change Host, through the same safety
    plan as `boltline switch`.
 4. The peer places the pointer at the matching point of its opposite edge.
-5. Later: clipboard sharing over the same link.
+5. The clipboard follows over the same link (see Clipboard).
 
 ### Edges
 
@@ -84,7 +84,34 @@ current receiver), all devices or none.
   that device's channel number; with the same channel for the peer on all
   devices (the usual setup) this is the same move.
 
+- A hand-over that falls back to a full device lookup waits if the
+  background lookup is running (one lookup at a time per process, see
+  `docs/protocolo.md`): up to a few seconds more, rarely.
+
 No input events travel over the network: the devices themselves move.
+
+## Clipboard
+
+After a hand-over, the computer that gave the devices away reads its
+clipboard and sends it (`Clip` messages); the other computer writes it to
+its own clipboard, so it is ready to paste once the devices arrive.
+
+- Content: text (UTF-8, at most 1 MiB) or a PNG image (at most 16 MiB). An
+  image wins when both are offered. Other types (files, HTML only) are not
+  sent.
+- Tools: `wl-paste` / `wl-copy` (package `wl-clipboard`) when
+  `WAYLAND_DISPLAY` is set, else `xclip` when `DISPLAY` is set. The daemon
+  needs those variables, like the pointer backend. Each tool run is limited
+  to 3 s.
+- Content both computers already have (the last one sent or received) is
+  not sent again. Only a hand-over through the edge sends the clipboard;
+  switching with the Easy-Switch key sends nothing.
+- One content is sent at a time; the clipboard never delays the hand-over
+  (it runs in its own thread, after the switch).
+- `--dry-run` sends nothing (it never hands over) and prints what it would
+  write instead of writing.
+- `boltline desktop` shows the clipboard backend, the offered types and what
+  would be sent (size only, never the content). Logs give type and size only.
 
 ## Link between daemons
 
