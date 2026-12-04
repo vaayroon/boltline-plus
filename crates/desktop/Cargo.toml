@@ -9,5 +9,8 @@ license.workspace = true
 
 [dependencies]
 thiserror.workspace = true
+
+# Used by the Qtile backend, which is Unix only.
+[target.'cfg(unix)'.dependencies]
 tracing.workspace = true
 serde_json.workspace = true

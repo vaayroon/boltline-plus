@@ -256,10 +256,7 @@ fn run(
     let k = known.clone();
     std::thread::spawn(move || refresh_loop(&s, own, &k));
     // Survives a lost desktop, and applies without one.
-    let clip = ClipCtx {
-        dry_run,
-        ..ClipCtx::default()
-    };
+    let clip = ClipCtx::new(dry_run);
     let mut desktop_problem = Notice::default();
     loop {
         let mut pointer = match open_desktop() {
@@ -435,6 +432,16 @@ struct ClipCtx {
     /// What both computers have in their clipboard.
     #[cfg(unix)]
     synced: crate::flow_clip::Synced,
+}
+
+impl ClipCtx {
+    fn new(dry_run: bool) -> Self {
+        Self {
+            dry_run,
+            #[cfg(unix)]
+            synced: crate::flow_clip::Synced::default(),
+        }
+    }
 }
 
 /// Clipboard content from the peer: written here, except in a dry run (also
@@ -677,10 +684,7 @@ mod tests {
     /// desktop.
     #[test]
     fn dry_run_never_writes_received_clipboard() {
-        let clip = ClipCtx {
-            dry_run: true,
-            ..ClipCtx::default()
-        };
+        let clip = ClipCtx::new(true);
         assert!(!received_clipboard(
             &clip,
             flow::message::CLIP_TEXT.into(),
