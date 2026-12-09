@@ -118,10 +118,13 @@ index, function and software ID, and a Device Name chunk does not say which
 offset it holds. With every reader using software ID `0x0A`, `boltline list`
 on PC1 while the daemon looked up printed `MX Master 3S ForMX M` in about 1
 of 7 runs: the request for offset `0x10` took the daemon's offset-0 reply
-(`4d58204d617374657220335320466f72`, "MX Master 3S For"). Each channel now
-rotates the software ID through `1..=15` at every request, from a starting
-point that differs per channel and per process, so another reader's reply
-rarely matches. Hosts Info `getHostInfo` and `getHostDescriptor` replies
+(`4d58204d617374657220335320466f72`, "MX Master 3S For"). Every request
+now takes the next software ID of `1..=15` from one counter shared by all
+channels of the process (shifted by the process ID), so two channels of the
+daemon reading at the same moment never share one, and another program's
+reply rarely matches. Observed once with a counter per channel: the
+daemon refused a Hosts Info reply (`asked for channel slot 0, got slot 77`);
+where that reply came from is not known. Hosts Info `getHostInfo` and `getHostDescriptor` replies
 must also name the slot asked for, or the read fails (the switch checks
 rely on them).
 

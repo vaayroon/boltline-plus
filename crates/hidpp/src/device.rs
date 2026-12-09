@@ -14,7 +14,8 @@ const ROOT_GET_FEATURE: u8 = 0;
 const ROOT_GET_PROTOCOL_VERSION: u8 = 1;
 const PING_DATA: u8 = 0x5A;
 /// Software ID for a channel that does not rotate them (see
-/// [`Channel::with_sw_id`]); channels rotate through `1..=15` by default.
+/// [`Channel::with_sw_id`]); channels take `1..=15` from a process-wide
+/// counter by default.
 pub const SW_ID: u8 = 0x0A;
 
 /// HID++ protocol version reported by a device.

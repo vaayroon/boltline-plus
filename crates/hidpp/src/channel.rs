@@ -22,18 +22,23 @@ enum SwIds {
     Fixed(u8),
     /// The next of `1..=15` at each request, after the last one used.
     Rotating { last: u8 },
+    /// The next of `1..=15` from a counter that other channels draw from
+    /// too, shifted by the process ID.
+    Shared(&'static AtomicU32),
 }
 
-/// Starting point for a new channel's software IDs. Every program reading
-/// a device sees every reply, and a reply carries only the software ID to
-/// tell whose request it answers (a name chunk does not even say which
-/// offset it is). Channels of one process start at different points, and
-/// the process ID shifts them between processes, so two readers rarely use
-/// the same software ID at the same moment.
-fn sw_id_seed() -> u8 {
-    static CHANNELS: AtomicU32 = AtomicU32::new(0);
-    let n = CHANNELS.fetch_add(7, Ordering::Relaxed);
-    u8::try_from(n.wrapping_add(std::process::id()) % 15).unwrap_or(0)
+/// Counter behind the software IDs of every channel of this process. Every
+/// program reading a device sees every reply, and a reply carries only the
+/// software ID to tell whose request it answers (a name chunk does not even
+/// say which offset it is). One counter for the whole process means two
+/// channels reading at the same moment (the daemon's watcher and a Flow
+/// lookup) never use the same software ID; the process ID shifts it between
+/// processes, so two programs rarely do.
+static PROCESS_SW_IDS: AtomicU32 = AtomicU32::new(0);
+
+fn shared_sw_id(counter: &AtomicU32) -> u8 {
+    let n = counter.fetch_add(1, Ordering::Relaxed);
+    u8::try_from(n.wrapping_add(std::process::id()) % 15).unwrap_or(0) + 1
 }
 
 /// Sends HID++ requests and waits for their matching replies. Unrelated
@@ -52,7 +57,7 @@ impl<T: Transport> Channel<T> {
             transport,
             timeout: DEFAULT_TIMEOUT,
             pending: VecDeque::new(),
-            sw_ids: SwIds::Rotating { last: sw_id_seed() },
+            sw_ids: SwIds::Shared(&PROCESS_SW_IDS),
         }
     }
 
@@ -81,6 +86,13 @@ impl<T: Transport> Channel<T> {
         self
     }
 
+    /// Draws software IDs from `counter` instead of the process-wide one.
+    #[cfg(test)]
+    fn with_shared_sw_ids(mut self, counter: &'static AtomicU32) -> Self {
+        self.sw_ids = SwIds::Shared(counter);
+        self
+    }
+
     /// Software ID for the next HID++ 2.0 request (`1..=15`; `0` is for
     /// device notifications).
     pub fn next_sw_id(&mut self) -> u8 {
@@ -90,6 +102,7 @@ impl<T: Transport> Channel<T> {
                 *last = *last % 15 + 1;
                 *last
             }
+            SwIds::Shared(counter) => shared_sw_id(counter),
         }
     }
 
@@ -281,6 +294,23 @@ pub(crate) mod tests {
         assert!((0..40).all(|_| (1..=15).contains(&fresh.next_sw_id())));
         let mut fixed = Channel::new(MockTransport::default()).with_sw_id(0x0A);
         assert_eq!((fixed.next_sw_id(), fixed.next_sw_id()), (0x0A, 0x0A));
+    }
+
+    /// Two channels reading at the same time (the daemon's watcher and a
+    /// Flow lookup) must not hand out the same software ID: 15 requests in
+    /// a row, from either channel, all get different ones.
+    #[test]
+    fn channels_of_one_process_do_not_share_software_ids() {
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let mut a = Channel::new(MockTransport::default()).with_shared_sw_ids(&COUNTER);
+        let mut b = Channel::new(MockTransport::default()).with_shared_sw_ids(&COUNTER);
+        let mut ids: Vec<u8> = (0..8).map(|_| a.next_sw_id()).collect();
+        ids.extend((0..7).map(|_| b.next_sw_id()));
+        let mut unique = ids.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), 15, "{ids:?}");
+        assert!(ids.iter().all(|id| (1..=15).contains(id)));
     }
 
     /// Verifier probe: a fixed software ID out of range is never used.

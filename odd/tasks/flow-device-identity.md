@@ -10,6 +10,9 @@ Branch: `fix/flow-device-identity`. Delivery: `ask-on-risk`. Tests: `cargo test 
 - S3. "puede ser que cuando se inicio todo tenia el teclado en un PC y el raton en otro PC o el raton apagado. No se bien. Pero habria que contemplar estos casos para que no pase lo que pasa ahora." Each computer remembers the last channel reported for each device (on both sides) instead of replacing the whole list, so a device on the other computer, off or asleep keeps its route. Decided by the user (L7): when a device has no route and several channels name the peer's receiver, the channel every reported route uses wins if it is one of them.
 - S4. Route names are compared ignoring case at the edge, as the keyboard's Easy-Switch key already does.
 - S5. Docs (`docs/flow.md`) describe S1-S4. README upgrade line gains `systemctl --user daemon-reload` (decided 2026-12-04, deferred to this feature).
+- S7. Flow knows every paired device of this computer's receivers and takes their connection state from the Easy-Switch watcher (`connected` / `disconnected`). At the edge it reads only the devices connected now; devices away are skipped without waiting for a timeout. A device that just arrived is moved with the others.
+- S8. Each computer keeps the routes it learned (its own and the peer's) in a state file, so a daemon restart or a reboot does not forget them.
+- S9. Software IDs come from one counter for the whole process, so two channels reading at the same time do not share one.
 - S6. Verified on hardware: the reboot case, keyboard and mouse on different computers at start, mouse off at start.
 
 ## Tasks
@@ -19,7 +22,10 @@ Branch: `fix/flow-device-identity`. Delivery: `ask-on-risk`. Tests: `cargo test 
 - [x] T3 (S3, S4) remembered routes, case-insensitive names. Tie-breaker: T3b pending decision. Route: inline.
 - [x] T4 (S5) docs. Route: inline.
 - [x] T3b (S3 assumption) tie-breaker. Route: inline. Risk: item 2 (switch safety).
-- [ ] T5 (S6) hardware test (user runs it).
+- [x] T6 (S9) process-wide software ID counter. Route: inline. Risk: item 4. RED (compile, no `with_shared_sw_ids`), GREEN hidpp 102.
+- [ ] T7 (S7) connection state from the watcher; read only connected devices. Route: inline. Risk: item 4 (threads share state).
+- [ ] T8 (S8) routes kept in a state file. Route: inline. Risk: none (new file).
+- [ ] T5 (S6, S7, S8) hardware test (user runs it).
 
 ## Log
 
@@ -34,3 +40,5 @@ Branch: `fix/flow-device-identity`. Delivery: `ask-on-risk`. Tests: `cargo test 
 - L8 T1 on PC1 hardware: new `boltline list` (rotating sw_id) 30 runs against the installed 0.3.0 daemon (fixed sw_id 0x0A, background lookup every 10 s): 0/30 garbled (before: about 1 in 7). Independent verifier launched over main..HEAD (risk items 2, 4).
 - L9 Independent verifier (main..HEAD): no candidate-caused blocker; S1 PARTIAL (no echo check on `getHostDescriptor`), S2-S5 PASS; tests and clippy exit 0. One correction batch: descriptor echo check, same-name routes stay apart in `Local::merge`, `with_sw_id` clamps out-of-range values; the three probes added as tests. RED observed for the merge probe; the other two ran after the fix (cargo stopped at the failing crate first). Workspace tests and clippy green. Not changed (notes, safe direction): receivers lists only grow; stale route names stay and can make the tie-breaker refuse.
 - L10 Native review (main..HEAD, lenses risk/resilience/reliability), consent granted by the user: approved and acknowledged, no blockers. Advisory, later work: address_key tested through slot_key only; Local::merge never prunes routes or receivers; sync tests use a fixed sw_id fixture.
+- L11 (2026-12-09) T5 on hardware: every crossing from PC1 worked; PC2 failures: Flow moved only the mouse (19:15:11, keyboard missing from `known`); "several channels of MX Keys S may lead to the paired computer ([1, 3])" after PC1's daemon restart (routes only in memory); slow crossings (timeouts on devices away); `unexpected reply: asked for channel slot 0, got slot 77` (echo check worked; per-channel rotation can still collide). User: "Yo no veo que funcione del todo bien hay algunos momento que no cambia, otros que arrastro y tarda mucho en pasar de un pc a otro o no pasa."
+- L12 User approved the plan (S7-S9): "adelante, sigue con el plan".
