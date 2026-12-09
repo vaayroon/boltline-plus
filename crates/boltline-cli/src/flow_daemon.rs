@@ -154,14 +154,15 @@ struct Devices {
 }
 
 impl Devices {
-    /// Takes in what a lookup started at `at` found. Devices are added,
-    /// never dropped: one asleep during the lookup is still read at the
-    /// edge once it connects.
+    /// Takes in what a lookup started at `at` found (see [`update_known`]).
+    /// A device away during the lookup stays known and is read at the edge
+    /// once it connects.
     fn take(&self, lookup: &Lookup, at: Instant) {
         record_lookup(&self.presence, lookup, at);
-        merge(
+        update_known(
             &mut self.known.lock().expect("known devices lock"),
-            known_from(lookup),
+            entries(&lookup.targets),
+            lookup.away.clone(),
             address_key,
         );
     }
@@ -248,9 +249,37 @@ fn record_lookup(presence: &Presence, lookup: &Lookup, at: Instant) {
 
 /// The devices a lookup makes known: those with Easy-Switch, and those away.
 fn known_from(lookup: &Lookup) -> Vec<DeviceEntry> {
-    let mut out = entries(&lookup.targets);
-    out.extend(lookup.away.iter().cloned());
-    out
+    let mut known = Vec::new();
+    update_known(
+        &mut known,
+        entries(&lookup.targets),
+        lookup.away.clone(),
+        address_key,
+    );
+    known
+}
+
+/// Takes in what a lookup found: devices `online` (read, with their own
+/// names) replace what was known about them; devices `away` are added only
+/// if unknown, so they keep the name read from them (the receiver's is
+/// shortened, `MX Master 3S M`, and would not match the peer's route).
+/// Devices of a receiver the lookup did not see at all are dropped: it was
+/// unplugged or came back under another path, and reading them at the edge
+/// would only fail.
+fn update_known<T>(
+    known: &mut Vec<T>,
+    online: Vec<T>,
+    away: Vec<T>,
+    key: impl Fn(&T) -> (String, u8),
+) {
+    let paths: Vec<String> = online.iter().chain(&away).map(|d| key(d).0).collect();
+    known.retain(|k| paths.contains(&key(k).0));
+    merge(known, online, &key);
+    for d in away {
+        if !known.iter().any(|k| key(k) == key(&d)) {
+            known.push(d);
+        }
+    }
 }
 
 fn prepare(presence: &Presence) -> anyhow::Result<Option<Prepared>> {
@@ -814,6 +843,52 @@ mod tests {
             key,
         );
         assert_eq!(known.len(), 2);
+    }
+
+    type Named = (&'static str, u8, &'static str);
+
+    fn named_key(d: &Named) -> (String, u8) {
+        slot_key(d.0, d.1)
+    }
+
+    /// Verifier probe (B1): a device away keeps the name read from it, not
+    /// the receiver's shortened one, so its route is found when it is back.
+    #[test]
+    fn devices_away_keep_the_name_read_from_the_device() {
+        let mut known: Vec<Named> = Vec::new();
+        let mac = ("/dev/hidraw7", 2, "MX Master 3S For Mac");
+        update_known(&mut known, vec![mac], vec![], named_key);
+        update_known(
+            &mut known,
+            vec![],
+            vec![("/dev/hidraw7", 2, "MX Master 3S M")],
+            named_key,
+        );
+        assert_eq!(known, vec![mac]);
+        // A device never read keeps the receiver's name meanwhile.
+        update_known(
+            &mut known,
+            vec![mac],
+            vec![("/dev/hidraw7", 3, "MX KEYS S")],
+            named_key,
+        );
+        assert_eq!(known, vec![mac, ("/dev/hidraw7", 3, "MX KEYS S")]);
+    }
+
+    /// Verifier probe (B2): a receiver that is gone (unplugged, or back
+    /// under another hidraw number) is forgotten, so the edge does not
+    /// fall back to a slow full lookup at every crossing.
+    #[test]
+    fn a_lookup_forgets_receivers_that_are_gone() {
+        let mut known: Vec<Named> = vec![("/dev/hidraw9", 1, "MX Keys S")];
+        let keys = ("/dev/hidraw7", 1, "MX Keys S");
+        update_known(
+            &mut known,
+            vec![keys],
+            vec![("/dev/hidraw7", 2, "MX Master 3S M")],
+            named_key,
+        );
+        assert_eq!(known, vec![keys, ("/dev/hidraw7", 2, "MX Master 3S M")]);
     }
 
     /// S7: a device that arrived after the last lookup is read at the edge

@@ -74,9 +74,12 @@ current receiver), all devices or none.
    moment ago is moved with the others and a device away is skipped
    without waiting for it to time out. A lookup older than the watcher's
    last report does not undo it. If a connected device does not answer, it
-   falls back to a full lookup. Lookups only add devices to the list and
-   refresh their names; a device is its receiver and slot, so a name read
-   wrong once does not leave a second entry.
+   falls back to a full lookup. Lookups add devices to the list and refresh
+   the names of those they read; a device away keeps the name read from it
+   (the receiver's is shortened, `MX Master 3S M`, and would not match the
+   peer's route). A device is its receiver and slot, so a name read wrong
+   once does not leave a second entry; the devices of a receiver a lookup no
+   longer finds (unplugged, or back under another path) are dropped.
 3. Send `Enter { id, position }`; the peer places its pointer and answers
    `Entered { id }`. Without that answer within 1 s, nothing is switched.
    A daemon in `--dry-run` only prints where the pointer would go and does
