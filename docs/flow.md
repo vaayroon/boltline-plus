@@ -51,7 +51,8 @@ differently). For each device, the target is the channel the peer
 reported for it. A receiver identity alone is not enough: after an unpair,
 a stale channel still names the same receiver as the real one. Without a
 route for the device, the target is the paired channel whose receiver the
-peer reported. If the peer reported
+peer reported; if several are (a stale one after an unpair), the channel
+every reported device uses wins when it is one of them. If the peer reported
 none yet (its devices have never been connected while its daemon ran), the
 target is the only paired channel whose receiver differs from the current
 one. With no match or several matches, nothing is switched. The result

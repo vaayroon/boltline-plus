@@ -193,7 +193,18 @@ pub fn plan_to_peer<'a>(
         };
         let channel = match reported {
             Some(channel) => channel,
-            None => peer_channel(c, peer_receivers)?,
+            None => match peer_channel(c, peer_receivers) {
+                // A device the peer never reported (asleep, off or on this
+                // computer while both daemons started), with a stale channel
+                // for the peer's receiver: the channel every reported device
+                // uses decides, if it is one of them.
+                Err(SwitchError::AmbiguousPeerChannel { device, channels }) => {
+                    common_channel(peer_channels)
+                        .filter(|ch| channels.contains(ch))
+                        .ok_or(SwitchError::AmbiguousPeerChannel { device, channels })?
+                }
+                other => other?,
+            },
         };
         if channel.checked_sub(1) == Some(c.host.current) {
             // The device is connected here, so its current receiver is this
@@ -206,6 +217,15 @@ pub fn plan_to_peer<'a>(
         moves.extend(plan(std::slice::from_ref(c), channel)?);
     }
     Ok(moves)
+}
+
+/// The channel every reported route uses, if they all agree.
+fn common_channel(peer_channels: &[(String, u8)]) -> Option<u8> {
+    let (_, first) = peer_channels.first()?;
+    peer_channels
+        .iter()
+        .all(|(_, ch)| ch == first)
+        .then_some(*first)
 }
 
 #[cfg(test)]
@@ -374,8 +394,9 @@ mod tests {
                 to: 0
             }]
         );
-        // Another device's report does not apply.
-        assert!(plan_to_peer(&c, &[RX_A], &[("MX Master 3S".into(), 1)]).is_err());
+        // Another device's report only breaks a tie between the candidate
+        // channels (1 and 3); channel 2 is not one of them.
+        assert!(plan_to_peer(&c, &[RX_A], &[("MX Master 3S".into(), 2)]).is_err());
     }
 
     #[test]
@@ -438,6 +459,31 @@ mod tests {
         let routes = vec![("MX KEYS S".to_owned(), 2), ("Pen".to_owned(), 3)];
         let moves = plan_to_peer(&[kb], &[RX_B], &routes).unwrap();
         assert_eq!(moves[0].to, 1);
+    }
+
+    #[test]
+    fn plan_to_peer_without_a_route_takes_the_channel_the_other_routes_use() {
+        // The mouse was never reported (asleep, off or here while both
+        // daemons started): channels 1 and 3 both name the peer's receiver.
+        // The keyboard's route says channel 1, so the mouse goes there too.
+        let kb = channels_to("MX Keys S", 1, &[Some(RX_B), Some(RX_A), Some(RX_B)]);
+        let mouse = channels_to("MX Master 3S", 1, &[Some(RX_B), Some(RX_A), Some(RX_B)]);
+        let routes = vec![("MX Keys S".to_owned(), 1)];
+        let moves = plan_to_peer(&[kb, mouse], &[RX_B], &routes).unwrap();
+        assert_eq!(moves.iter().map(|m| m.to).collect::<Vec<_>>(), vec![0, 0]);
+        // Routes that disagree decide nothing: still refused.
+        let mouse = channels_to("MX Master 3S", 1, &[Some(RX_B), Some(RX_A), Some(RX_B)]);
+        let mixed = vec![("A".to_owned(), 1), ("B".to_owned(), 3)];
+        assert!(matches!(
+            plan_to_peer(&[mouse], &[RX_B], &mixed),
+            Err(SwitchError::AmbiguousPeerChannel { .. })
+        ));
+        // No route at all: still refused.
+        let mouse = channels_to("MX Master 3S", 1, &[Some(RX_B), Some(RX_A), Some(RX_B)]);
+        assert!(matches!(
+            plan_to_peer(&[mouse], &[RX_B], &[]),
+            Err(SwitchError::AmbiguousPeerChannel { .. })
+        ));
     }
 
     #[test]
