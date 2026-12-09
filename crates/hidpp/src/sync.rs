@@ -69,6 +69,9 @@ struct State {
     features: HashMap<u16, Option<u8>>,
     /// Set after a failed lookup: no new attempt from reports before this.
     retry_after: Option<Instant>,
+    /// Link state last reported. Lookups make the receiver announce every
+    /// device again; an unchanged state is not reported twice.
+    online: bool,
 }
 
 /// Watches one HID++ interface and makes devices follow each other.
@@ -93,6 +96,7 @@ impl<T: Transport> Follower<T> {
                             name: d.name.clone(),
                             features: HashMap::new(),
                             retry_after: None,
+                            online: d.online,
                         },
                     )
                 })
@@ -118,6 +122,13 @@ impl<T: Transport> Follower<T> {
         if let Some(c) = parse_connection(&msg) {
             if c.link_up && self.change_host_index(index).is_none() {
                 self.prepare(index);
+            }
+            let changed = self
+                .devices
+                .get_mut(&index)
+                .is_some_and(|s| std::mem::replace(&mut s.online, c.link_up) != c.link_up);
+            if !changed {
+                return Ok(Vec::new());
             }
             return Ok(vec![Event::Connection {
                 device,
@@ -565,6 +576,30 @@ mod tests {
             written(&f).last().unwrap(),
             &set_current_host(KEYBOARD, 0x0a, 1)
         );
+    }
+
+    /// A lookup asks the receiver to announce every device (every 10 s in
+    /// the daemon): a device already known connected is not reported again.
+    #[test]
+    fn a_repeated_link_state_is_not_reported_again() {
+        let mut mock = MockTransport::default();
+        startup(&mut mock);
+        let up = vec![0x10, MOUSE, 0x41, 0x10, 0x01, 0x34, 0xb0];
+        let down = vec![0x10, MOUSE, 0x41, 0x10, 0x41, 0x34, 0xb0];
+        for m in [up.clone(), down, up] {
+            mock.reads.push_back(m);
+        }
+        let mut f = follower(mock, true, false);
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            seen.extend(f.poll(Duration::from_millis(20)).unwrap());
+        }
+        let link = |link_up| Event::Connection {
+            device: "MX Master 3S".into(),
+            index: MOUSE,
+            link_up,
+        };
+        assert_eq!(seen, vec![link(false), link(true)]);
     }
 
     #[test]

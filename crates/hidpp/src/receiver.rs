@@ -4,13 +4,21 @@
 //! `0x81` (short register) or `0x83` (long register). See
 //! `docs/protocolo.md` for the observed reply layouts.
 
+use std::time::Duration;
+
 use crate::channel::Channel;
 use crate::error::{Error, Hidpp10ErrorCode, ProtocolError};
 use crate::message::{Message, READ_LONG_REGISTER, RECEIVER_INDEX, REG_RECEIVER_INFO, ReportKind};
+use crate::notification::parse_connection;
 use crate::transport::Transport;
 
 const READ_SHORT_REGISTER: u8 = 0x81;
+const WRITE_SHORT_REGISTER: u8 = 0x80;
 const REG_CONNECTION_STATE: u8 = 0x02;
+/// Written to the connection state register: announce every paired device.
+const ANNOUNCE_DEVICES: u8 = 0x02;
+/// How long to wait for announcements still coming after the reply.
+const ANNOUNCE_WAIT: Duration = Duration::from_millis(30);
 const BOLT_PAIRING_INFO: u8 = 0x50;
 const BOLT_DEVICE_NAME: u8 = 0x60;
 
@@ -134,6 +142,35 @@ impl<'a, T: Transport> Receiver<'a, T> {
         self.channel.request(&req)
     }
 
+    /// Asks the receiver to announce every paired device and returns each
+    /// one's slot and whether its link is up. Asking a device that is not
+    /// connected waits for a timeout (seconds); this takes milliseconds.
+    /// Every program reading the receiver also sees these announcements.
+    pub fn link_states(&mut self) -> Result<Vec<(u8, bool)>, Error> {
+        let req = Message::new(
+            ReportKind::Short,
+            RECEIVER_INDEX,
+            WRITE_SHORT_REGISTER,
+            REG_CONNECTION_STATE,
+            &[ANNOUNCE_DEVICES, 0, 0],
+        )?;
+        self.channel.request(&req)?;
+        let mut out = Vec::new();
+        let mut seen = 0;
+        // Bounded: other reports may keep coming.
+        while seen < 64 {
+            let Some(m) = self.channel.next_message(ANNOUNCE_WAIT)? else {
+                break;
+            };
+            seen += 1;
+            if let Some(c) = parse_connection(&m) {
+                out.retain(|(slot, _)| *slot != c.index);
+                out.push((c.index, c.link_up));
+            }
+        }
+        Ok(out)
+    }
+
     /// Number of devices currently connected to the receiver.
     pub fn connected_count(&mut self) -> Result<u8, Error> {
         Ok(self.read_short(REG_CONNECTION_STATE)?.params()[1])
@@ -221,6 +258,25 @@ mod tests {
         v.extend_from_slice(params);
         v.resize(20, 0);
         v
+    }
+
+    /// The receiver announces every paired device when asked (real reply
+    /// from PC1's Bolt receiver, 12 ms); the mouse here is away.
+    #[test]
+    fn link_states_come_from_the_receiver_announcements() {
+        let mut mock = MockTransport::default();
+        mock.reads.push_back(vec![0x10, 0x01, 0x41, 0x10, 0x01, 0x78, 0xB3]);
+        mock.reads.push_back(vec![0x10, 0x03, 0x41, 0x10, 0x42, 0x34, 0xB0]);
+        mock.reads.push_back(vec![0x10, 0xFF, 0x80, 0x02, 0x00, 0x00, 0x00]);
+        let mut ch = Channel::new(mock);
+
+        let states = Receiver::new(&mut ch).link_states().unwrap();
+
+        assert_eq!(states, vec![(1, true), (3, false)]);
+        assert_eq!(
+            ch_written(&ch),
+            vec![vec![0x10, 0xFF, 0x80, 0x02, 0x02, 0x00, 0x00]]
+        );
     }
 
     #[test]

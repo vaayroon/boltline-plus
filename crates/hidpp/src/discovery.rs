@@ -136,6 +136,16 @@ fn details_if_online<T: crate::transport::Transport>(
     matches!(presence, Presence::Online(_)).then(|| read_details(channel, index))
 }
 
+/// A device the receiver announced with its link down is away: pinging it
+/// would only wait for a timeout (2 s, retried once). Devices announced
+/// connected, or not announced, are pinged.
+fn known_away(links: &[(u8, bool)], slot: u8) -> Option<Presence> {
+    links
+        .iter()
+        .any(|&(s, up)| s == slot && !up)
+        .then_some(Presence::Unreachable)
+}
+
 /// Enumerates every Logitech HID++ interface and what is behind it.
 /// Interfaces that cannot be opened are logged and skipped.
 pub fn discover(backend: &HidBackend) -> Vec<Node> {
@@ -188,12 +198,19 @@ fn probe(backend: &HidBackend, interface: InterfaceInfo) -> Result<Node, Error> 
     }
 
     let connected = Receiver::new(&mut channel).connected_count().ok();
+    let links = Receiver::new(&mut channel)
+        .link_states()
+        .map_err(|e| tracing::debug!(error = %e, "receiver did not announce its devices"))
+        .unwrap_or_default();
     let mut devices = Vec::new();
     for slot in 1..=MAX_SLOTS {
         let Some(pairing) = Receiver::new(&mut channel).paired_device(slot)? else {
             continue;
         };
-        let presence = ping(&mut channel, slot)?;
+        let presence = match known_away(&links, slot) {
+            Some(away) => away,
+            None => ping(&mut channel, slot)?,
+        };
         let details = details_if_online(&mut channel, slot, presence);
         devices.push(SlotDevice {
             pairing,
@@ -207,4 +224,20 @@ fn probe(backend: &HidBackend, interface: InterfaceInfo) -> Result<Node, Error> 
         connected,
         devices,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only a device announced with its link down is skipped; a device
+    /// announced connected, or not announced at all, is still pinged.
+    #[test]
+    fn only_devices_announced_away_skip_the_ping() {
+        let links = [(1, true), (3, false)];
+        assert_eq!(known_away(&links, 3), Some(Presence::Unreachable));
+        assert_eq!(known_away(&links, 1), None);
+        assert_eq!(known_away(&links, 2), None);
+        assert_eq!(known_away(&[], 3), None);
+    }
 }

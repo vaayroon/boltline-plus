@@ -71,6 +71,27 @@ and mouse connected **and** with both switched away to another host, so the
 count does not reflect live connections (it likely counts paired devices).
 `boltline` derives the online count from pings instead.
 
+**Announce devices**: writing `0x02` to this register (`10 FF 80 02 02 00
+00`) makes the receiver send one connection notification `0x41` per paired
+device, then the write reply. Observed on PC1's Bolt receiver within 12 ms:
+
+| report | meaning |
+|---|---|
+| `10 01 41 10 01 78 b3` | slot 1 (MX Keys S), link up |
+| `10 03 41 10 02 34 b0` | slot 3 (MX Master 3S), link up |
+| `10 ff 80 02 00 00 00` | write reply |
+
+With both devices on the other computer, the notifications came with the
+link-lost bit (`0x40` of the first parameter) set: the daemon running at
+the same time printed `disconnected` for both. Every program reading the
+receiver sees these notifications. Lookups use them to skip pinging a
+device whose link is down: on PC2 a ping to a device off or away waited for
+the timeout (2 s, retried once), about 8 s per lookup with both away; on
+PC1 the same ping failed at once. Devices announced connected, or not
+announced, are still pinged. The daemon's Easy-Switch watcher reports a
+link state only when it changes, so these repeated announcements do not
+print `connected` again.
+
 ### `0x00` notification flags (short)
 
 Observed reply `00 01 00`.
