@@ -100,6 +100,11 @@ current receiver), all devices or none.
   that device's channel number; with the same channel for the peer on all
   devices (the usual setup) this is the same move.
 
+- The daemon starts Flow from the remembered routes (`flow-state.json`) and
+  looks its devices up in the background: that lookup waits for every
+  device that is off or away to time out (17 s seen with the mouse off and
+  the keyboard on the other computer). A crossing before it finishes does
+  the lookup itself and switches when it is done, a few seconds late.
 - A hand-over that falls back to a full device lookup waits if the
   background lookup is running (one lookup at a time per process, see
   `docs/protocolo.md`): up to a few seconds more, rarely.

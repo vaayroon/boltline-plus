@@ -117,7 +117,7 @@ pub fn start(dry_run: bool) -> FlowLink {
     std::thread::spawn(move || {
         let mut problem = Notice::default();
         loop {
-            match prepare(&presence) {
+            match prepare() {
                 Ok(Some(p)) => {
                     let devices = Devices {
                         known: p.known.clone(),
@@ -247,18 +247,6 @@ fn record_lookup(presence: &Presence, lookup: &Lookup, at: Instant) {
     }
 }
 
-/// The devices a lookup makes known: those with Easy-Switch, and those away.
-fn known_from(lookup: &Lookup) -> Vec<DeviceEntry> {
-    let mut known = Vec::new();
-    update_known(
-        &mut known,
-        entries(&lookup.targets),
-        lookup.away.clone(),
-        address_key,
-    );
-    known
-}
-
 /// Takes in what a lookup found: devices `online` (read, with their own
 /// names) replace what was known about them; devices `away` are added only
 /// if unknown, so they keep the name read from them (the receiver's is
@@ -282,7 +270,7 @@ fn update_known<T>(
     }
 }
 
-fn prepare(presence: &Presence) -> anyhow::Result<Option<Prepared>> {
+fn prepare() -> anyhow::Result<Option<Prepared>> {
     let dir = config_dir()?;
     let config = Config::load(&dir)?;
     let Some(peer_cfg) = config.peer else {
@@ -300,21 +288,14 @@ fn prepare(presence: &Presence) -> anyhow::Result<Option<Prepared>> {
     let peer_address = peer::resolve(&peer_cfg.address, config.port)?;
     let listener = std::net::TcpListener::bind(("0.0.0.0", config.port))
         .with_context(|| format!("cannot listen on port {}", config.port))?;
-    let at = Instant::now();
-    let lookup = HidBackend::new()
-        .map_err(anyhow::Error::from)
-        .and_then(|b| lookup_targets(&b))
-        .unwrap_or(Lookup {
-            targets: Vec::new(),
-            unreadable: Vec::new(),
-            away: Vec::new(),
-        });
-    record_lookup(presence, &lookup, at);
-    // Devices away keep the route remembered from before (S8).
+    // Starts from what was remembered (S8), not from a device lookup: a
+    // lookup waits for every device that is off or away to time out (17 s
+    // seen with the mouse off and the keyboard on the other computer), and
+    // the edge would not switch meanwhile. The first lookup runs at once in
+    // the background (`refresh_loop`).
     let (state, remembered) = StateFile::open(dir.clone());
-    let mut own = remembered.own;
-    own.merge(local_info(&lookup.targets));
-    let known = Arc::new(Mutex::new(known_from(&lookup)));
+    let own = remembered.own;
+    let known = Known::default();
     let (session, events) = Session::start(
         listener,
         SessionConfig {
@@ -474,25 +455,30 @@ fn run(p: Prepared, switches: &Receiver<KeySwitch>, devices: Devices, dry_run: b
 /// computer, asleep or off) report nothing: their last route is kept.
 fn refresh_loop(session: &Session, mut own: Local, devices: &Devices, state: &StateFile) {
     loop {
-        std::thread::sleep(RECEIVERS_EVERY);
+        refresh(session, &mut own, devices);
         // What the peer reported since is kept too.
         state.save_if_changed(session);
-        let Ok(backend) = HidBackend::new() else {
-            continue;
-        };
-        let at = Instant::now();
-        let Ok(lookup) = lookup_targets(&backend) else {
-            continue;
-        };
-        devices.take(&lookup, at);
-        // Devices away keep their last route (see `Local::merge`).
-        let mut merged = own.clone();
-        merged.merge(local_info(&lookup.targets));
-        if merged != own {
-            own = merged.clone();
-            session.set_own(merged);
-            state.save_if_changed(session);
-        }
+        std::thread::sleep(RECEIVERS_EVERY);
+    }
+}
+
+/// One lookup of this computer's devices; tells the peer when what this
+/// computer reports changed.
+fn refresh(session: &Session, own: &mut Local, devices: &Devices) {
+    let Ok(backend) = HidBackend::new() else {
+        return;
+    };
+    let at = Instant::now();
+    let Ok(lookup) = lookup_targets(&backend) else {
+        return;
+    };
+    devices.take(&lookup, at);
+    // Devices away keep their last route (see `Local::merge`).
+    let mut merged = own.clone();
+    merged.merge(local_info(&lookup.targets));
+    if merged != *own {
+        *own = merged.clone();
+        session.set_own(merged);
     }
 }
 
