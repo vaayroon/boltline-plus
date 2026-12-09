@@ -1,6 +1,7 @@
 //! Request/reply exchange over a [`Transport`].
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::error::Error;
@@ -14,6 +15,27 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(2);
 /// oldest is dropped.
 const MAX_PENDING: usize = 64;
 
+/// Software IDs a channel puts in its HID++ 2.0 requests.
+#[derive(Debug, Clone, Copy)]
+enum SwIds {
+    /// Always the same one.
+    Fixed(u8),
+    /// The next of `1..=15` at each request, after the last one used.
+    Rotating { last: u8 },
+}
+
+/// Starting point for a new channel's software IDs. Every program reading
+/// a device sees every reply, and a reply carries only the software ID to
+/// tell whose request it answers (a name chunk does not even say which
+/// offset it is). Channels of one process start at different points, and
+/// the process ID shifts them between processes, so two readers rarely use
+/// the same software ID at the same moment.
+fn sw_id_seed() -> u8 {
+    static CHANNELS: AtomicU32 = AtomicU32::new(0);
+    let n = CHANNELS.fetch_add(7, Ordering::Relaxed);
+    u8::try_from(n.wrapping_add(std::process::id()) % 15).unwrap_or(0)
+}
+
 /// Sends HID++ requests and waits for their matching replies. Unrelated
 /// HID++ messages received meanwhile (notifications, other replies) are
 /// kept for [`Channel::next_message`]; non-HID++ reports are skipped.
@@ -21,6 +43,7 @@ pub struct Channel<T> {
     transport: T,
     timeout: Duration,
     pending: VecDeque<Message>,
+    sw_ids: SwIds,
 }
 
 impl<T: Transport> Channel<T> {
@@ -29,6 +52,7 @@ impl<T: Transport> Channel<T> {
             transport,
             timeout: DEFAULT_TIMEOUT,
             pending: VecDeque::new(),
+            sw_ids: SwIds::Rotating { last: sw_id_seed() },
         }
     }
 
@@ -41,6 +65,30 @@ impl<T: Transport> Channel<T> {
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
+    }
+
+    /// Uses always `sw_id` (`1..=15`) instead of rotating software IDs.
+    pub fn with_sw_id(mut self, sw_id: u8) -> Self {
+        self.sw_ids = SwIds::Fixed(sw_id);
+        self
+    }
+
+    /// Rotates software IDs starting after `last` (`0` starts at `1`).
+    pub fn with_sw_id_seed(mut self, last: u8) -> Self {
+        self.sw_ids = SwIds::Rotating { last };
+        self
+    }
+
+    /// Software ID for the next HID++ 2.0 request (`1..=15`; `0` is for
+    /// device notifications).
+    pub fn next_sw_id(&mut self) -> u8 {
+        match &mut self.sw_ids {
+            SwIds::Fixed(id) => *id,
+            SwIds::Rotating { last } => {
+                *last = *last % 15 + 1;
+                *last
+            }
+        }
     }
 
     /// Sends a message without waiting for a reply. Used for commands after
@@ -220,6 +268,17 @@ pub(crate) mod tests {
         let next = ch.next_message(Duration::from_millis(10)).unwrap();
 
         assert_eq!(next, Some(Message::decode(&event).unwrap()));
+    }
+
+    #[test]
+    fn software_ids_rotate_through_1_to_15() {
+        let mut ch = Channel::new(MockTransport::default()).with_sw_id_seed(14);
+        let ids: Vec<u8> = (0..3).map(|_| ch.next_sw_id()).collect();
+        assert_eq!(ids, vec![15, 1, 2]);
+        let mut fresh = Channel::new(MockTransport::default());
+        assert!((0..40).all(|_| (1..=15).contains(&fresh.next_sw_id())));
+        let mut fixed = Channel::new(MockTransport::default()).with_sw_id(0x0A);
+        assert_eq!((fixed.next_sw_id(), fixed.next_sw_id()), (0x0A, 0x0A));
     }
 
     #[test]

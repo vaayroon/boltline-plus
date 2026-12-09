@@ -13,7 +13,8 @@ pub const ROOT_FEATURE_INDEX: u8 = 0x00;
 const ROOT_GET_FEATURE: u8 = 0;
 const ROOT_GET_PROTOCOL_VERSION: u8 = 1;
 const PING_DATA: u8 = 0x5A;
-/// Software ID used by this library for its requests.
+/// Software ID for a channel that does not rotate them (see
+/// [`Channel::with_sw_id`]); channels rotate through `1..=15` by default.
 pub const SW_ID: u8 = 0x0A;
 
 /// HID++ protocol version reported by a device.
@@ -40,8 +41,8 @@ pub enum Presence {
     Hidpp10Only,
 }
 
-fn call(function: u8) -> FunctionCall {
-    FunctionCall::new(function, SW_ID).expect("function IDs used by this crate are < 16")
+fn call(function: u8, sw_id: u8) -> FunctionCall {
+    FunctionCall::new(function, sw_id).expect("function IDs used by this crate are < 16")
 }
 
 /// Pings `device_index`. A device that is asleep may miss the first ping
@@ -50,7 +51,7 @@ pub fn ping<T: Transport>(channel: &mut Channel<T>, device_index: u8) -> Result<
     let req = Message::feature_request(
         device_index,
         ROOT_FEATURE_INDEX,
-        call(ROOT_GET_PROTOCOL_VERSION),
+        call(ROOT_GET_PROTOCOL_VERSION, channel.next_sw_id()),
         &[0, 0, PING_DATA],
     )?;
     let mut retried = false;
@@ -190,7 +191,9 @@ impl<'a, T: Transport> Device<'a, T> {
         function: u8,
         params: &[u8],
     ) -> Result<Message, Error> {
-        let req = Message::feature_request(self.index, feature_index, call(function), params)?;
+        let sw_id = self.channel.next_sw_id();
+        let req =
+            Message::feature_request(self.index, feature_index, call(function, sw_id), params)?;
         self.channel.request(&req)
     }
 
@@ -293,6 +296,12 @@ impl<T: Transport> Device<'_, T> {
         (0..count)
             .map(|host| {
                 let mut slot = parse_host_slot(self.call(fi, 1, &[host])?.params());
+                if slot.host != host {
+                    return Err(Error::UnexpectedReply(format!(
+                        "asked for channel slot {host}, got slot {}",
+                        slot.host
+                    )));
+                }
                 if slot.paired {
                     // Not every device may offer descriptors: unknown, not fatal.
                     slot.receiver = match self.call(fi, 2, &[host, 0]) {
@@ -314,7 +323,8 @@ impl<T: Transport> Device<'_, T> {
     /// [`crate::switch::plan`].
     pub fn set_current_host(&mut self, host: u8) -> Result<(), Error> {
         let fi = self.require(id::CHANGE_HOST)?;
-        let req = Message::feature_request(self.index, fi, call(1), &[host])?;
+        let sw_id = self.channel.next_sw_id();
+        let req = Message::feature_request(self.index, fi, call(1, sw_id), &[host])?;
         self.channel.send(&req)
     }
 }
@@ -368,7 +378,9 @@ mod tests {
     fn channel(reads: Vec<Vec<u8>>) -> Channel<MockTransport> {
         let mut mock = MockTransport::default();
         mock.reads.extend(reads);
-        Channel::new(mock).with_timeout(Duration::from_millis(10))
+        Channel::new(mock)
+            .with_timeout(Duration::from_millis(10))
+            .with_sw_id(SW_ID)
     }
 
     fn long(dev: u8, feat: u8, addr: u8, params: &[u8]) -> Vec<u8> {
@@ -469,6 +481,37 @@ mod tests {
     }
 
     #[test]
+    fn reply_to_another_reader_is_not_taken() {
+        // Another program reads the same name: its replies carry its own
+        // software ID. Ours rotate: 1, 2, 3.
+        let mut ch = channel(vec![
+            long(3, 2, 0x01, &[20]),               // our length (sw 1)
+            long(3, 2, 0x11, b"MX Master 3S For"), // other reader (sw 1)
+            long(3, 2, 0x12, b"MX Master 3S For"), // our offset 0 (sw 2)
+            long(3, 2, 0x13, b" Mac"),             // our offset 16 (sw 3)
+        ])
+        .with_sw_id_seed(0);
+        let features = HashMap::from([(id::DEVICE_NAME, Some(2))]);
+        let mut dev = Device::with_features(&mut ch, 3, features);
+        assert_eq!(dev.name().unwrap(), "MX Master 3S For Mac");
+    }
+
+    #[test]
+    fn host_slot_reply_for_another_slot_is_refused() {
+        let mut ch = channel(vec![
+            long(1, 9, 0x0A, &[2, 0]),     // two channels, current 0
+            long(1, 10, 0x1A, &[0, 0, 5]), // slot 0: not paired
+            long(1, 10, 0x1A, &[0, 1, 5]), // asked slot 1, says slot 0
+        ]);
+        let features = HashMap::from([(id::CHANGE_HOST, Some(9)), (id::HOSTS_INFO, Some(10))]);
+        let mut dev = Device::with_features(&mut ch, 1, features);
+        assert!(matches!(
+            dev.host_slots().unwrap_err(),
+            Error::UnexpectedReply(_)
+        ));
+    }
+
+    #[test]
     fn parses_battery_replies() {
         assert_eq!(
             parse_unified_battery(&[85, 0x04, 0x00, 0x00]),
@@ -560,7 +603,9 @@ mod tests {
             long(0xFF, 0x0B, &[0x2A, 0x07]),       // getHostDescriptor: error
             long(0x0B, 0x1A, &[0x01, 0x00, 0x05]), // host 1 empty
         ]);
-        let mut ch = Channel::new(mock).with_timeout(Duration::from_millis(10));
+        let mut ch = Channel::new(mock)
+            .with_timeout(Duration::from_millis(10))
+            .with_sw_id(SW_ID);
 
         let slots = Device::new(&mut ch, 1).host_slots().unwrap();
 

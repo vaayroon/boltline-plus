@@ -113,6 +113,17 @@ lookups at once made each other miss devices (seen on PC1 with two threads:
 at a time per process; another program reading at the same moment can still
 collide (for example `boltline list` while the daemon looks up).
 
+HID++ 2.0 replies have the same problem: a reply carries only feature
+index, function and software ID, and a Device Name chunk does not say which
+offset it holds. With every reader using software ID `0x0A`, `boltline list`
+on PC1 while the daemon looked up printed `MX Master 3S ForMX M` in about 1
+of 7 runs: the request for offset `0x10` took the daemon's offset-0 reply
+(`4d58204d617374657220335320466f72`, "MX Master 3S For"). Each channel now
+rotates the software ID through `1..=15` at every request, from a starting
+point that differs per channel and per process, so another reader's reply
+rarely matches. A Hosts Info `getHostInfo` reply must also name the slot
+asked for, or the read fails.
+
 **Device name**: sub-register `0x60 + slot`, second request byte = chunk
 number starting at 1.
 

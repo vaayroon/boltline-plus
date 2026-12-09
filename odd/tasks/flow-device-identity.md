@@ -1,0 +1,30 @@
+# Flow device identity
+
+Objective: Flow must move keyboard and mouse together after a reboot, with devices on different computers, off or asleep, and with concurrent HID++ readers.
+Branch: `fix/flow-device-identity`. Delivery: `ask-on-risk`. Tests: `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`.
+
+## Specs
+
+- S1. Replies from other readers must not be taken as ours. Evidence: `boltline list` on PC1 while the daemon ran printed `MX Master 3S ForMX M` (request `getDeviceName` offset `0x10` got the offset-0 reply). Every request gets its own software ID (rotating `1..=15`, seeded per process), so a reply to another reader does not match. A Hosts Info slot reply must name the slot asked for.
+- S2. The list of known devices identifies a device by receiver interface and slot, not by name; each lookup refreshes its name. A name read once wrong must not leave a second entry that blocks the hand-over.
+- S3. "puede ser que cuando se inicio todo tenia el teclado en un PC y el raton en otro PC o el raton apagado. No se bien. Pero habria que contemplar estos casos para que no pase lo que pasa ahora." Each computer remembers the last channel reported for each device (on both sides) instead of replacing the whole list, so a device on the other computer, off or asleep keeps its route. When a device has no route and several channels name the peer's receiver, the channel every reported route uses wins if it is one of them.
+- S4. Route names are compared ignoring case at the edge, as the keyboard's Easy-Switch key already does.
+- S5. Docs (`docs/flow.md`) describe S1-S4. README upgrade line gains `systemctl --user daemon-reload` (decided 2026-12-04, deferred to this feature).
+- S6. Verified on hardware: the reboot case, keyboard and mouse on different computers at start, mouse off at start.
+
+## Tasks
+
+- [x] T1 (S1) rotating software ID, slot echo check. Route: inline. Risk: item 4 (concurrent readers), item 2 (switch safety guard).
+- [ ] T2 (S2) known devices keyed by address. Route: inline.
+- [ ] T3 (S3, S4) remembered routes, tie-breaker, case-insensitive names. Route: inline.
+- [ ] T4 (S5) docs. Route: inline.
+- [ ] T5 (S6) hardware test (user runs it).
+
+## Log
+
+- L1 (2026-12-09) User: "Copiar de PC1 a PC2 funciona y viceersa tambien. Ahora lo que falla es pasar del PC2 al 1. Falla tanto arrastrando el mouse como pulsando el E-S, el teclado pasa de PC2 a PC1 pero el raton se queda en el PC2." PC2 log: "Flow: not switching: several channels of X Master 3S For MX M may lead to the paired computer ([1, 3]); refusing to switch" and "Not following: cannot verify that channel 1 is paired on MX Master 3S For Mac; refusing to switch".
+- L2 After `systemctl --user restart boltline-daemon.service` on PC2 the switch worked; `boltline list` printed `MX Master 3S ForMX M` on both PCs. Reproduced on PC1 (1 in 7 runs) with the debug trace above.
+- L3 User: "puede ser que cuando se inicio todo tenia el teclado en un PC y el raton en otro PC o el raton apagado. ... habria que contemplar estos casos". Code check: `refresh_loop` replaces the reported routes, so a device away is forgotten; `address_key` includes the name, so a garbled name leaves a second entry.
+- L4 User: "adelante, vamos con esta nueva feature/fix. Adelante!"
+- Not explained yet: PC2 sync "cannot verify that channel 1 is paired" (no WARN, so possibly "device away"); recheck after T1.
+- L5 T1: RED (compile: no `with_sw_id_seed`, `next_sw_id`, `UnexpectedReply`), GREEN 97/97 hidpp tests; workspace clippy and tests clean. Hardware check on PC1 pending: the mouse was offline during the run (receiver name `MX Master 3S M` shown).

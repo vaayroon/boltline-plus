@@ -378,7 +378,9 @@ mod tests {
     }
 
     fn follower(mock: MockTransport, mouse_online: bool, dry_run: bool) -> Follower<MockTransport> {
-        let ch = Channel::new(mock).with_timeout(Duration::from_millis(20));
+        let ch = Channel::new(mock)
+            .with_timeout(Duration::from_millis(20))
+            .with_sw_id(crate::device::SW_ID);
         Follower::new(ch, devices(mouse_online), dry_run)
     }
 
