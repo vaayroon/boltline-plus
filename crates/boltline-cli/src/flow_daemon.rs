@@ -119,10 +119,7 @@ pub fn start(dry_run: bool) -> FlowLink {
         loop {
             match prepare() {
                 Ok(Some(p)) => {
-                    let devices = Devices {
-                        known: p.known.clone(),
-                        presence,
-                    };
+                    let devices = Devices::new(p.known.clone(), presence);
                     return run(p, &switches, devices, dry_run);
                 }
                 Ok(None) => return,
@@ -151,9 +148,35 @@ pub struct FlowLink {
 struct Devices {
     known: Known,
     presence: Presence,
+    /// Set once the first lookup was taken in.
+    looked_up: Arc<(Mutex<bool>, std::sync::Condvar)>,
 }
 
+/// A crossing that reads devices longer than this says so.
+const SLOW_CROSSING: Duration = Duration::from_secs(1);
+
+/// How long a crossing waits for the first lookup after the start.
+const FIRST_LOOKUP_WAIT: Duration = Duration::from_secs(15);
+
 impl Devices {
+    fn new(known: Known, presence: Presence) -> Self {
+        Self {
+            known,
+            presence,
+            looked_up: Arc::default(),
+        }
+    }
+
+    /// Waits up to `timeout` for the first lookup; true once it was taken in.
+    fn wait_first_lookup(&self, timeout: Duration) -> bool {
+        let (done, changed) = &*self.looked_up;
+        let guard = done.lock().expect("first lookup lock");
+        let (guard, _) = changed
+            .wait_timeout_while(guard, timeout, |done| !*done)
+            .expect("first lookup lock");
+        *guard
+    }
+
     /// Takes in what a lookup started at `at` found (see [`update_known`]).
     /// A device away during the lookup stays known and is read at the edge
     /// once it connects.
@@ -165,6 +188,14 @@ impl Devices {
             lookup.away.clone(),
             address_key,
         );
+        self.first_lookup_over();
+    }
+
+    /// The first lookup is over, taken in or failed: crossings stop waiting.
+    fn first_lookup_over(&self) {
+        let (done, changed) = &*self.looked_up;
+        *done.lock().expect("first lookup lock") = true;
+        changed.notify_all();
     }
 }
 
@@ -456,6 +487,7 @@ fn run(p: Prepared, switches: &Receiver<KeySwitch>, devices: Devices, dry_run: b
 fn refresh_loop(session: &Session, mut own: Local, devices: &Devices, state: &StateFile) {
     loop {
         refresh(session, &mut own, devices);
+        devices.first_lookup_over();
         // What the peer reported since is kept too.
         state.save_if_changed(session);
         std::thread::sleep(RECEIVERS_EVERY);
@@ -666,14 +698,20 @@ fn cross(session: &Session, st: &State, position: u16) -> anyhow::Result<()> {
         anyhow::bail!("the other computer is not connected");
     }
     let started = Instant::now();
+    // Right after the start: the first lookup is running and a full lookup
+    // here would only wait for it, then do it all again.
+    st.devices.wait_first_lookup(FIRST_LOOKUP_WAIT);
+    let waited = started.elapsed();
     let backend = HidBackend::new()?;
     let known = st.devices.known.lock().expect("known devices lock").clone();
     // Fast path: read the channels of the devices connected here now. If
     // one of them does not answer, fall back to a full lookup.
     let now = connected(&known, &st.devices.presence, address_key);
+    let mut full = false;
     let targets = match reread_targets(&backend, &now) {
         Ok(t) if !t.is_empty() => t,
         quick => {
+            full = true;
             if let Err(e) = quick {
                 tracing::debug!(error = %e, "flow: known devices not readable, full lookup");
             }
@@ -688,7 +726,29 @@ fn cross(session: &Session, st: &State, position: u16) -> anyhow::Result<()> {
             lookup.targets
         }
     };
-    tracing::debug!(elapsed = ?started.elapsed(), "flow: devices read");
+    let elapsed = started.elapsed();
+    if elapsed >= SLOW_CROSSING {
+        // Said, so a slow hand-over can be told apart in the log.
+        println!(
+            "Flow: devices read in {:.1} s ({}{}).",
+            elapsed.as_secs_f32(),
+            if full {
+                "full lookup"
+            } else {
+                "connected devices"
+            },
+            if waited >= SLOW_CROSSING {
+                format!(
+                    ", {:.1} s waiting for the first lookup",
+                    waited.as_secs_f32()
+                )
+            } else {
+                String::new()
+            }
+        );
+    } else {
+        tracing::debug!(?elapsed, "flow: devices read");
+    }
     let candidates = candidates(&targets);
     let routes: Vec<(String, u8)> = session
         .peer_routes()
@@ -784,10 +844,7 @@ mod tests {
             dry_run,
             screens: fake.screens().unwrap(),
             screens_at: Instant::now(),
-            devices: Devices {
-                known: Known::default(),
-                presence: Presence::default(),
-            },
+            devices: Devices::new(Known::default(), Presence::default()),
             armed: true,
         });
         drain(
@@ -835,6 +892,27 @@ mod tests {
 
     fn named_key(d: &Named) -> (String, u8) {
         slot_key(d.0, d.1)
+    }
+
+    /// A crossing right after the start waits for the first lookup instead
+    /// of starting a second one behind it (L16: 25 s on PC2).
+    #[test]
+    fn the_edge_waits_for_the_first_lookup() {
+        let devices = Devices::new(Known::default(), Presence::default());
+        assert!(!devices.wait_first_lookup(Duration::from_millis(20)));
+        let d = devices.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            let empty = Lookup {
+                targets: Vec::new(),
+                unreadable: Vec::new(),
+                away: Vec::new(),
+            };
+            d.take(&empty, Instant::now());
+        });
+        assert!(devices.wait_first_lookup(Duration::from_secs(5)));
+        t.join().unwrap();
+        assert!(devices.wait_first_lookup(Duration::ZERO));
     }
 
     /// Verifier probe (B1): a device away keeps the name read from it, not
@@ -971,10 +1049,7 @@ mod tests {
             dry_run: true,
             screens: fake.screens().unwrap(),
             screens_at: Instant::now(),
-            devices: Devices {
-                known: Known::default(),
-                presence: Presence::default(),
-            },
+            devices: Devices::new(Known::default(), Presence::default()),
             armed: true,
         });
         let deadline = Instant::now() + Duration::from_secs(2);
