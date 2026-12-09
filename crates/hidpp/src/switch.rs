@@ -177,12 +177,14 @@ pub fn plan_to_peer<'a>(
     let mut moves = Vec::new();
     for c in candidates {
         // Routes are keyed by device name: only use one when the name is
-        // unique on both sides.
+        // unique on both sides. Names are compared ignoring case: receivers
+        // and devices spell them differently ("MX KEYS S").
+        let same = |a: &str| a.eq_ignore_ascii_case(c.name);
         let reported = match (
-            candidates.iter().filter(|o| o.name == c.name).count(),
+            candidates.iter().filter(|o| same(o.name)).count(),
             peer_channels
                 .iter()
-                .filter(|(device, _)| device == c.name)
+                .filter(|(device, _)| same(device))
                 .collect::<Vec<_>>()
                 .as_slice(),
         ) {
@@ -425,6 +427,17 @@ mod tests {
             plan_to_peer(&stale, &[], &[("k".into(), 3)]),
             Err(SwitchError::SameReceiver { .. })
         ));
+    }
+
+    #[test]
+    fn plan_to_peer_matches_reported_names_ignoring_case() {
+        // Channel 3 is a stale entry for the peer's receiver (after an
+        // unpair); the route says channel 2.
+        let kb = channels_to("MX Keys S", 0, &[Some(RX_A), Some(RX_B), Some(RX_B)]);
+        // Another device uses channel 3, so only the name decides.
+        let routes = vec![("MX KEYS S".to_owned(), 2), ("Pen".to_owned(), 3)];
+        let moves = plan_to_peer(&[kb], &[RX_B], &routes).unwrap();
+        assert_eq!(moves[0].to, 1);
     }
 
     #[test]

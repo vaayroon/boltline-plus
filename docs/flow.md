@@ -42,7 +42,12 @@ device is connected to a computer, that computer's daemon knows the channel
 the device uses to reach it; the daemons tell each other these routes
 (device name and channel) and the identities of their own receivers (the 6
 bytes each device stores per channel in Hosts Info, see
-`docs/protocolo.md`). For each device, the target is the channel the peer
+`docs/protocolo.md`). Each daemon keeps the last route of every device,
+when it looks up its own devices and when the peer reports: a device asleep,
+off or on the other computer reports nothing and keeps the route it had
+(also across a restart of the other daemon, while this one runs). Device
+names are compared ignoring case (receivers and devices spell them
+differently). For each device, the target is the channel the peer
 reported for it. A receiver identity alone is not enough: after an unpair,
 a stale channel still names the same receiver as the real one. Without a
 route for the device, the target is the paired channel whose receiver the
@@ -62,8 +67,9 @@ current receiver), all devices or none.
    the channels of the devices that lookup found (about 0.4 s for two Bolt
    devices). If one of them does not answer, it falls back to a full lookup.
    The background lookup only adds devices to that list (a device asleep
-   during it is still read at the edge); a full lookup at the edge replaces
-   it. A device connected in the last 10 s may not be in the list yet.
+   during it is still read at the edge) and refreshes the name of those it
+   finds; a device is its receiver and slot, so a name read wrong once
+   does not leave a second entry. A full lookup at the edge replaces it. A device connected in the last 10 s may not be in the list yet.
 3. Send `Enter { id, position }`; the peer places its pointer and answers
    `Entered { id }`. Without that answer within 1 s, nothing is switched.
    A daemon in `--dry-run` only prints where the pointer would go and does
@@ -206,7 +212,9 @@ JSON inside the encrypted frames, so the set can grow:
   this computer's receiver identities in hex and may be absent.
 - `Receivers { receivers, routes }`: the lists changed. `routes` (also in
   `Hello`, may be absent) holds `{ device, channel }` for each device
-  connected to the sender: the 1-based channel it uses to reach the sender.
+  the sender has seen connected: the 1-based channel it uses to reach the
+  sender. The receiver adds both lists to what it knew (see "Which channel
+  leads to the peer").
 - `Ping`, `Pong`: liveness.
 - `Enter { id, position }`: the pointer comes to the receiving computer
   through its edge facing the sender, at `position` (0..=10000).

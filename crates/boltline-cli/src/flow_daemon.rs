@@ -207,8 +207,15 @@ fn merge<T, K: PartialEq>(known: &mut Vec<T>, found: Vec<T>, key: impl Fn(&T) ->
     }
 }
 
-fn address_key(e: &DeviceEntry) -> (String, u8, String) {
-    (e.address.interface.path(), e.address.index, e.name.clone())
+/// A device is its receiver interface and slot. Not its name: a name read
+/// wrong once (or the receiver's spelling while the device was away) would
+/// leave a second entry for the same device, read again at every edge.
+fn address_key(e: &DeviceEntry) -> (String, u8) {
+    slot_key(&e.address.interface.path(), e.address.index)
+}
+
+fn slot_key(path: &str, index: u8) -> (String, u8) {
+    (path.to_owned(), index)
 }
 
 fn entries(targets: &[SwitchTarget]) -> Vec<DeviceEntry> {
@@ -298,8 +305,8 @@ fn run(
 }
 
 /// Looks up this computer's receivers and routes again from time to time
-/// and tells the peer when they changed. Devices away on the other computer
-/// report nothing: the last known lists are kept.
+/// and tells the peer when they changed. Devices away (on the other
+/// computer, asleep or off) report nothing: their last route is kept.
 fn refresh_loop(session: &Session, mut own: Local, known: &Known) {
     loop {
         std::thread::sleep(RECEIVERS_EVERY);
@@ -316,10 +323,12 @@ fn refresh_loop(session: &Session, mut own: Local, known: &Known) {
             entries(&targets),
             address_key,
         );
-        let found = local_info(&targets);
-        if !found.routes.is_empty() && found != own {
-            own = found.clone();
-            session.set_own(found);
+        // Devices away keep their last route (see `Local::merge`).
+        let mut merged = own.clone();
+        merged.merge(local_info(&targets));
+        if merged != own {
+            own = merged.clone();
+            session.set_own(merged);
         }
     }
 }
@@ -608,6 +617,26 @@ mod tests {
         assert_eq!(known, vec![("kbd", 1), ("mouse", 2)]);
         merge(&mut known, vec![("pen", 1)], |d| d.0);
         assert_eq!(known, vec![("kbd", 1), ("mouse", 2), ("pen", 1)]);
+    }
+
+    #[test]
+    fn a_device_renamed_by_a_later_lookup_keeps_one_entry() {
+        type Seen = (&'static str, u8, &'static str);
+        let key = |d: &Seen| slot_key(d.0, d.1);
+        let mut known: Vec<Seen> = vec![("/dev/hidraw7", 2, "MX Master 3S ForMX M")];
+        merge(
+            &mut known,
+            vec![("/dev/hidraw7", 2, "MX Master 3S For Mac")],
+            key,
+        );
+        assert_eq!(known, vec![("/dev/hidraw7", 2, "MX Master 3S For Mac")]);
+        // Another slot or receiver is another device.
+        merge(
+            &mut known,
+            vec![("/dev/hidraw8", 2, "MX Master 3S For Mac")],
+            key,
+        );
+        assert_eq!(known.len(), 2);
     }
 
     /// Verifier probe (B1): a dry run never moves the pointer.

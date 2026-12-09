@@ -7,7 +7,7 @@ Branch: `fix/flow-device-identity`. Delivery: `ask-on-risk`. Tests: `cargo test 
 
 - S1. Replies from other readers must not be taken as ours. Evidence: `boltline list` on PC1 while the daemon ran printed `MX Master 3S ForMX M` (request `getDeviceName` offset `0x10` got the offset-0 reply). Every request gets its own software ID (rotating `1..=15`, seeded per process), so a reply to another reader does not match. A Hosts Info slot reply must name the slot asked for.
 - S2. The list of known devices identifies a device by receiver interface and slot, not by name; each lookup refreshes its name. A name read once wrong must not leave a second entry that blocks the hand-over.
-- S3. "puede ser que cuando se inicio todo tenia el teclado en un PC y el raton en otro PC o el raton apagado. No se bien. Pero habria que contemplar estos casos para que no pase lo que pasa ahora." Each computer remembers the last channel reported for each device (on both sides) instead of replacing the whole list, so a device on the other computer, off or asleep keeps its route. When a device has no route and several channels name the peer's receiver, the channel every reported route uses wins if it is one of them.
+- S3. "puede ser que cuando se inicio todo tenia el teclado en un PC y el raton en otro PC o el raton apagado. No se bien. Pero habria que contemplar estos casos para que no pase lo que pasa ahora." Each computer remembers the last channel reported for each device (on both sides) instead of replacing the whole list, so a device on the other computer, off or asleep keeps its route. Assumption pending user decision (L6): when a device has no route and several channels name the peer's receiver, the channel every reported route uses wins if it is one of them.
 - S4. Route names are compared ignoring case at the edge, as the keyboard's Easy-Switch key already does.
 - S5. Docs (`docs/flow.md`) describe S1-S4. README upgrade line gains `systemctl --user daemon-reload` (decided 2026-12-04, deferred to this feature).
 - S6. Verified on hardware: the reboot case, keyboard and mouse on different computers at start, mouse off at start.
@@ -15,9 +15,10 @@ Branch: `fix/flow-device-identity`. Delivery: `ask-on-risk`. Tests: `cargo test 
 ## Tasks
 
 - [x] T1 (S1) rotating software ID, slot echo check. Route: inline. Risk: item 4 (concurrent readers), item 2 (switch safety guard).
-- [ ] T2 (S2) known devices keyed by address. Route: inline.
-- [ ] T3 (S3, S4) remembered routes, tie-breaker, case-insensitive names. Route: inline.
-- [ ] T4 (S5) docs. Route: inline.
+- [x] T2 (S2) known devices keyed by address. Route: inline.
+- [x] T3 (S3, S4) remembered routes, case-insensitive names. Tie-breaker: T3b pending decision. Route: inline.
+- [x] T4 (S5) docs. Route: inline.
+- [ ] T3b (S3 assumption) tie-breaker. Route: inline. Risk: item 2 (switch safety).
 - [ ] T5 (S6) hardware test (user runs it).
 
 ## Log
@@ -28,3 +29,4 @@ Branch: `fix/flow-device-identity`. Delivery: `ask-on-risk`. Tests: `cargo test 
 - L4 User: "adelante, vamos con esta nueva feature/fix. Adelante!"
 - Not explained yet: PC2 sync "cannot verify that channel 1 is paired" (no WARN, so possibly "device away"); recheck after T1.
 - L5 T1: RED (compile: no `with_sw_id_seed`, `next_sw_id`, `UnexpectedReply`), GREEN 97/97 hidpp tests; workspace clippy and tests clean. Hardware check on PC1 pending: the mouse was offline during the run (receiver name `MX Master 3S M` shown).
+- L6 T2-T4: RED observed for T3 (`plan_to_peer_matches_reported_names_ignoring_case` failed; `Local::merge` missing), GREEN workspace tests and clippy. T2 test written with the new key helper (no RED against the old key). The tie-breaker broke the existing test "Another device's report does not apply" (an earlier deliberate design), so it was taken out and asked to the user.

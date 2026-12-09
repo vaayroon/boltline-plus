@@ -42,6 +42,31 @@ pub struct Local {
     pub routes: Vec<Route>,
 }
 
+impl Local {
+    /// Adds what `found` reports to what was known: new receivers are
+    /// added, and each reported device's route replaces the one with the
+    /// same name (ignoring case). Devices not reported keep their last
+    /// route: a device asleep, off or on the other computer reports nothing,
+    /// and forgetting it would leave Flow without its channel.
+    pub fn merge(&mut self, found: Local) {
+        for r in found.receivers {
+            if !self.receivers.contains(&r) {
+                self.receivers.push(r);
+            }
+        }
+        for route in found.routes {
+            match self
+                .routes
+                .iter_mut()
+                .find(|k| k.device.eq_ignore_ascii_case(&route.device))
+            {
+                Some(known) => *known = route,
+                None => self.routes.push(route),
+            }
+        }
+    }
+}
+
 /// Settings of a session.
 #[derive(Debug)]
 pub struct SessionConfig {
@@ -373,10 +398,15 @@ impl Shared {
         link.stream().set_write_timeout(Some(PING_EVERY))?;
         let (reader, writer) = link.split()?;
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let peer = decode_receivers(&hello.receivers);
-        *lock(&self.peer) = Local {
-            receivers: peer.clone(),
-            routes: hello.routes,
+        // Merged, not replaced: after the peer restarts, its devices away
+        // from it keep the routes it reported before.
+        let peer = {
+            let mut known = lock(&self.peer);
+            known.merge(Local {
+                receivers: decode_receivers(&hello.receivers),
+                routes: hello.routes,
+            });
+            known.receivers.clone()
         };
         *lock(&self.last_seen) = Instant::now();
         let old = lock(&self.current).replace(Current { generation, writer });
@@ -510,10 +540,13 @@ fn read_loop(shared: &Arc<Shared>, mut reader: LinkReader, generation: u64) {
                 }
             }
             Message::Receivers { receivers, routes } => {
-                let list = decode_receivers(&receivers);
-                *lock(&shared.peer) = Local {
-                    receivers: list.clone(),
-                    routes,
+                let list = {
+                    let mut known = lock(&shared.peer);
+                    known.merge(Local {
+                        receivers: decode_receivers(&receivers),
+                        routes,
+                    });
+                    known.receivers.clone()
                 };
                 shared.event(Event::PeerReceivers(list));
             }
@@ -632,6 +665,67 @@ mod tests {
                 device: "MX Keys S".into(),
                 channel: 1
             }]
+        );
+        p.a.0.stop();
+        p.b.0.stop();
+    }
+
+    fn route(device: &str, channel: u8) -> Route {
+        Route {
+            device: device.into(),
+            channel,
+        }
+    }
+
+    #[test]
+    fn merge_keeps_devices_not_reported_and_updates_the_others() {
+        let mut known = Local {
+            receivers: vec![A_RX],
+            routes: vec![route("MX Keys S", 1), route("MX Master 3S For Mac", 1)],
+        };
+        // The mouse is on the other computer: only the keyboard is reported,
+        // on another channel and spelled as its receiver does.
+        known.merge(Local {
+            receivers: vec![B_RX],
+            routes: vec![route("MX KEYS S", 2)],
+        });
+        assert_eq!(known.receivers, vec![A_RX, B_RX]);
+        assert_eq!(
+            known.routes,
+            vec![route("MX KEYS S", 2), route("MX Master 3S For Mac", 1)]
+        );
+    }
+
+    #[test]
+    fn peer_routes_survive_a_report_without_the_device() {
+        let p = start_pair(vec![A_RX], vec![B_RX]);
+        next(&p.a.1);
+        next(&p.b.1);
+        let wait_routes = |n: usize, channel: u8| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                let r = p.b.0.peer_routes();
+                if r.len() == n && r[0].channel == channel {
+                    return r;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            p.b.0.peer_routes()
+        };
+        p.a.0.set_own(Local {
+            receivers: vec![A_RX],
+            routes: vec![route("MX Keys S", 1), route("MX Master 3S", 1)],
+        });
+        assert_eq!(wait_routes(2, 1).len(), 2);
+        // Keyboard and mouse on different computers: A reports only the
+        // keyboard, now through channel 3. B still knows the mouse's route.
+        p.a.0.set_own(Local {
+            receivers: vec![A_RX],
+            routes: vec![route("MX Keys S", 3)],
+        });
+        assert_eq!(
+            wait_routes(2, 3),
+            vec![route("MX Keys S", 3), route("MX Master 3S", 1)]
         );
         p.a.0.stop();
         p.b.0.stop();
