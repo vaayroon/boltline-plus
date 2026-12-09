@@ -44,8 +44,10 @@ the device uses to reach it; the daemons tell each other these routes
 bytes each device stores per channel in Hosts Info, see
 `docs/protocolo.md`). Each daemon keeps the last route of every device,
 when it looks up its own devices and when the peer reports: a device asleep,
-off or on the other computer reports nothing and keeps the route it had
-(also across a restart of the other daemon, while this one runs). Device
+off or on the other computer reports nothing and keeps the route it had.
+Both lists (its own and the peer's) are saved in `flow-state.json`, so a
+restart or a reboot of either computer does not forget them; what the peer
+reports after a restart replaces what was remembered for those devices. Device
 names are compared ignoring case (receivers and devices spell them
 differently). For each device, the target is the channel the peer
 reported for it. A receiver identity alone is not enough: after an unpair,
@@ -205,6 +207,11 @@ Under `$XDG_CONFIG_HOME/boltline/` (default `~/.config/boltline/`):
   the screen the peer is on (`left`, `right`, `top`, `bottom`).
   `clipboard = false` turns clipboard sharing off; the key is written only
   when off, and versions before it refuse a file that has it.
+- `flow-state.json`: the receivers and routes this computer and the peer
+  reported last (see "Which channel leads to the peer"), written by the
+  daemon when they change (checked every 10 s). Entries are never removed:
+  after replacing a receiver or renaming a device, stop the daemon and delete
+  the file. A damaged file is reported and ignored.
 
 ## Messages
 

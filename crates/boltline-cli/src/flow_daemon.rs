@@ -15,6 +15,7 @@ use flow::link::unhex;
 use flow::message::Route;
 use flow::peer;
 use flow::session::{Event, Local, Session, SessionConfig};
+use flow::state::Remembered;
 use hidpp::discovery::DeviceEntry;
 use hidpp::switch::{current_receiver, plan_to_peer};
 use hidpp::transport::hidapi::HidBackend;
@@ -117,9 +118,12 @@ pub fn start(dry_run: bool) -> FlowLink {
         let mut problem = Notice::default();
         loop {
             match prepare(&presence) {
-                Ok(Some((session, events, side, own, known))) => {
-                    let devices = Devices { known, presence };
-                    return run(&session, &events, &switches, side, own, devices, dry_run);
+                Ok(Some(p)) => {
+                    let devices = Devices {
+                        known: p.known.clone(),
+                        presence,
+                    };
+                    return run(p, &switches, devices, dry_run);
                 }
                 Ok(None) => return,
                 Err(e) => {
@@ -163,7 +167,16 @@ impl Devices {
     }
 }
 
-type Prepared = (Session, Receiver<Event>, Edge, Local, Known);
+/// A started Flow session and what it starts from.
+struct Prepared {
+    session: Session,
+    events: Receiver<Event>,
+    edge: Edge,
+    /// What this computer reports first.
+    own: Local,
+    known: Known,
+    state: StateFile,
+}
 
 /// Devices of this computer's receivers: those with Easy-Switch seen by a
 /// lookup, and those away during it (they may have it). The ones connected
@@ -268,7 +281,10 @@ fn prepare(presence: &Presence) -> anyhow::Result<Option<Prepared>> {
             away: Vec::new(),
         });
     record_lookup(presence, &lookup, at);
-    let own = local_info(&lookup.targets);
+    // Devices away keep the route remembered from before (S8).
+    let (state, remembered) = StateFile::open(dir.clone());
+    let mut own = remembered.own;
+    own.merge(local_info(&lookup.targets));
     let known = Arc::new(Mutex::new(known_from(&lookup)));
     let (session, events) = Session::start(
         listener,
@@ -281,12 +297,20 @@ fn prepare(presence: &Presence) -> anyhow::Result<Option<Prepared>> {
         },
         own.clone(),
     )?;
+    session.remember_peer(remembered.peer);
     println!(
         "Flow: paired computer {} on the {} side.",
         peer_cfg.address,
         format!("{side:?}").to_lowercase()
     );
-    Ok(Some((session, events, edge_of(side), own, known)))
+    Ok(Some(Prepared {
+        session,
+        events,
+        edge: edge_of(side),
+        own,
+        known,
+        state,
+    }))
 }
 
 /// Receivers this computer's connected devices use now, and the channel
@@ -358,21 +382,22 @@ struct State {
     armed: bool,
 }
 
-fn run(
-    session: &Session,
-    events: &Receiver<Event>,
-    switches: &Receiver<KeySwitch>,
-    edge: Edge,
-    own: Local,
-    devices: Devices,
-    dry_run: bool,
-) {
+fn run(p: Prepared, switches: &Receiver<KeySwitch>, devices: Devices, dry_run: bool) {
+    let Prepared {
+        session,
+        events,
+        edge,
+        own,
+        state,
+        ..
+    } = p;
+    let (session, events) = (&session, &events);
     // Looking devices up takes seconds (HID timeouts on devices that are
     // away): never on the thread that watches the pointer and answers
     // entries, or the answers come too late.
     let s = session.clone();
     let d = devices.clone();
-    std::thread::spawn(move || refresh_loop(&s, own, &d));
+    std::thread::spawn(move || refresh_loop(&s, own, &d, &state));
     // Survives a lost desktop, and applies without one.
     let clip = ClipCtx::new(dry_run);
     let mut desktop_problem = Notice::default();
@@ -418,9 +443,11 @@ fn run(
 /// Looks up this computer's receivers and routes again from time to time
 /// and tells the peer when they changed. Devices away (on the other
 /// computer, asleep or off) report nothing: their last route is kept.
-fn refresh_loop(session: &Session, mut own: Local, devices: &Devices) {
+fn refresh_loop(session: &Session, mut own: Local, devices: &Devices, state: &StateFile) {
     loop {
         std::thread::sleep(RECEIVERS_EVERY);
+        // What the peer reported since is kept too.
+        state.save_if_changed(session);
         let Ok(backend) = HidBackend::new() else {
             continue;
         };
@@ -435,6 +462,45 @@ fn refresh_loop(session: &Session, mut own: Local, devices: &Devices) {
         if merged != own {
             own = merged.clone();
             session.set_own(merged);
+            state.save_if_changed(session);
+        }
+    }
+}
+
+/// The routes Flow learned, kept in the configuration directory so a
+/// restart or a reboot does not forget them (see `flow::state`).
+struct StateFile {
+    dir: std::path::PathBuf,
+    saved: Mutex<Remembered>,
+}
+
+impl StateFile {
+    /// Reads what was remembered in `dir`; a damaged file is reported and
+    /// remembers nothing.
+    fn open(dir: std::path::PathBuf) -> (Self, Remembered) {
+        let remembered = Remembered::load(&dir).unwrap_or_else(|e| {
+            println!("Flow: starting without the remembered routes ({e}).");
+            Remembered::default()
+        });
+        let file = Self {
+            dir,
+            saved: Mutex::new(remembered.clone()),
+        };
+        (file, remembered)
+    }
+
+    fn save_if_changed(&self, session: &Session) {
+        let now = Remembered {
+            own: session.own(),
+            peer: session.peer(),
+        };
+        let mut saved = self.saved.lock().expect("state file lock");
+        if *saved == now {
+            return;
+        }
+        match now.save(&self.dir) {
+            Ok(()) => *saved = now,
+            Err(e) => tracing::warn!(error = %e, "flow: cannot save the routes"),
         }
     }
 }

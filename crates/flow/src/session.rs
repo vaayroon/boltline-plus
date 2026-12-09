@@ -275,6 +275,25 @@ impl Session {
         lock(&self.shared.peer).routes.clone()
     }
 
+    /// What this computer reports.
+    pub fn own(&self) -> Local {
+        lock(&self.shared.own).clone()
+    }
+
+    /// What the peer reported, plus what was remembered about it.
+    pub fn peer(&self) -> Local {
+        lock(&self.shared.peer).clone()
+    }
+
+    /// Adds what was remembered about the peer (before a restart) for the
+    /// devices it has not reported since: its reports are newer.
+    pub fn remember_peer(&self, remembered: Local) {
+        let mut known = lock(&self.shared.peer);
+        let mut merged = remembered;
+        merged.merge(std::mem::take(&mut *known));
+        *known = merged;
+    }
+
     /// Updates what this computer reports and tells the peer.
     pub fn set_own(&self, own: Local) {
         let message = Message::Receivers {
@@ -751,6 +770,39 @@ mod tests {
         assert_eq!(
             wait_routes(2, 3),
             vec![route("MX Keys S", 3), route("MX Master 3S", 1)]
+        );
+        p.a.0.stop();
+        p.b.0.stop();
+    }
+
+    /// S8: what was remembered about the peer before a restart is used
+    /// until the peer reports again; its newer reports win.
+    #[test]
+    fn remembered_peer_routes_fill_in_until_the_peer_reports() {
+        let p = start_pair(vec![A_RX], vec![B_RX]);
+        p.b.0.remember_peer(Local {
+            receivers: vec![A_RX],
+            routes: vec![route("MX Master 3S", 1), route("MX Keys S", 3)],
+        });
+        assert_eq!(p.b.0.peer().routes.len(), 2);
+        next(&p.a.1);
+        next(&p.b.1);
+        let own = Local {
+            receivers: vec![A_RX],
+            routes: vec![route("MX Keys S", 1)],
+        };
+        p.a.0.set_own(own.clone());
+        assert_eq!(p.a.0.own(), own);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && p.b.0.peer().routes.contains(&route("MX Keys S", 3)) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            p.b.0.peer(),
+            Local {
+                receivers: vec![A_RX],
+                routes: vec![route("MX Master 3S", 1), route("MX Keys S", 1)],
+            }
         );
         p.a.0.stop();
         p.b.0.stop();

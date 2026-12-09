@@ -24,7 +24,7 @@ Branch: `fix/flow-device-identity`. Delivery: `ask-on-risk`. Tests: `cargo test 
 - [x] T3b (S3 assumption) tie-breaker. Route: inline. Risk: item 2 (switch safety).
 - [x] T6 (S9) process-wide software ID counter. Route: inline. Risk: item 4. RED (compile, no `with_shared_sw_ids`), GREEN hidpp 102.
 - [x] T7 (S7) connection state from the watcher; read only connected devices. Route: inline. Risk: item 4 (threads share state). RED (compile: no `Presence`, `connected`), GREEN workspace tests and clippy.
-- [ ] T8 (S8) routes kept in a state file. Route: inline. Risk: none (new file).
+- [x] T8 (S8) routes kept in a state file. Route: inline. Risk: none (new file). RED (compile: no `Remembered`, `remember_peer`), GREEN workspace tests and clippy.
 - [ ] T5 (S6, S7, S8) hardware test (user runs it).
 
 ## Log
