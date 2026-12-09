@@ -40,8 +40,13 @@ pub struct FollowMove {
 /// Something the follower observed or did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
-    /// A tracked device connected to or disconnected from this host.
-    Connection { device: String, link_up: bool },
+    /// A tracked device (receiver slot `index`) connected to or
+    /// disconnected from this host.
+    Connection {
+        device: String,
+        index: u8,
+        link_up: bool,
+    },
     /// A tracked device announced it is leaving for `target` (0-based).
     HostChange { device: String, target: u8 },
     /// The other devices were moved (or would be, in dry-run mode).
@@ -116,6 +121,7 @@ impl<T: Transport> Follower<T> {
             }
             return Ok(vec![Event::Connection {
                 device,
+                index,
                 link_up: c.link_up,
             }]);
         }
@@ -257,21 +263,22 @@ impl<T: Transport> Follower<T> {
 }
 
 /// Polls every follower in turn, `slice` at a time, passing each event to
-/// `on_event`, until one of them fails (for example because its receiver
-/// was unplugged). Returns that error so the caller can rediscover.
+/// `on_event` with the position of the follower in `followers`, until one
+/// of them fails (for example because its receiver was unplugged). Returns
+/// that error so the caller can rediscover.
 /// Returns [`Error::NothingToWatch`] at once when `followers` is empty.
 pub fn watch<T: Transport>(
     followers: &mut [Follower<T>],
     slice: Duration,
-    mut on_event: impl FnMut(&Event),
+    mut on_event: impl FnMut(usize, &Event),
 ) -> Error {
     if followers.is_empty() {
         return Error::NothingToWatch;
     }
     loop {
-        for f in followers.iter_mut() {
+        for (i, f) in followers.iter_mut().enumerate() {
             match f.poll(slice) {
-                Ok(events) => events.iter().for_each(&mut on_event),
+                Ok(events) => events.iter().for_each(|e| on_event(i, e)),
                 Err(e) => return e,
             }
         }
@@ -547,6 +554,7 @@ mod tests {
             first,
             vec![Event::Connection {
                 device: "MX Master 3S".into(),
+                index: MOUSE,
                 link_up: true
             }]
         );
@@ -569,17 +577,21 @@ mod tests {
         let mut followers = [follower(mock, true, false)];
         let mut seen = Vec::new();
 
-        let err = watch(&mut followers, Duration::from_millis(20), |e| {
-            seen.push(e.clone())
+        let err = watch(&mut followers, Duration::from_millis(20), |i, e| {
+            seen.push((i, e.clone()))
         });
 
         assert!(matches!(err, Error::Transport(_)), "got {err:?}");
         assert_eq!(
             seen,
-            vec![Event::Connection {
-                device: "MX Master 3S".into(),
-                link_up: false
-            }]
+            vec![(
+                0,
+                Event::Connection {
+                    device: "MX Master 3S".into(),
+                    index: MOUSE,
+                    link_up: false
+                }
+            )]
         );
     }
 
@@ -626,7 +638,7 @@ mod tests {
     #[test]
     fn watch_returns_at_once_without_followers() {
         let mut followers: [Follower<MockTransport>; 0] = [];
-        let err = watch(&mut followers, Duration::from_millis(20), |_| {});
+        let err = watch(&mut followers, Duration::from_millis(20), |_, _| {});
         assert!(matches!(err, Error::NothingToWatch), "got {err:?}");
     }
 

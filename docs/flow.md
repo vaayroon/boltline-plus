@@ -65,12 +65,16 @@ current receiver), all devices or none.
 2. Read the channels of the devices again and plan the moves for all of
    them; any refusal stops here. Looking for devices takes seconds, so the
    daemon does it every 10 s in the background and, at the edge, only reads
-   the channels of the devices that lookup found (about 0.4 s for two Bolt
-   devices). If one of them does not answer, it falls back to a full lookup.
-   The background lookup only adds devices to that list (a device asleep
-   during it is still read at the edge) and refreshes the name of those it
-   finds; a device is its receiver and slot, so a name read wrong once
-   does not leave a second entry. A full lookup at the edge replaces it. A device connected in the last 10 s may not be in the list yet.
+   the channels of the devices connected now (about 0.4 s for two Bolt
+   devices). Flow knows every device paired with this computer's receivers,
+   connected or not, and takes their state from the Easy-Switch watcher
+   (the `connected` / `disconnected` lines), so a device that arrived a
+   moment ago is moved with the others and a device away is skipped
+   without waiting for it to time out. A lookup older than the watcher's
+   last report does not undo it. If a connected device does not answer, it
+   falls back to a full lookup. Lookups only add devices to the list and
+   refresh their names; a device is its receiver and slot, so a name read
+   wrong once does not leave a second entry.
 3. Send `Enter { id, position }`; the peer places its pointer and answers
    `Entered { id }`. Without that answer within 1 s, nothing is switched.
    A daemon in `--dry-run` only prints where the pointer would go and does
