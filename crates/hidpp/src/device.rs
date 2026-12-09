@@ -305,6 +305,14 @@ impl<T: Transport> Device<'_, T> {
                 if slot.paired {
                     // Not every device may offer descriptors: unknown, not fatal.
                     slot.receiver = match self.call(fi, 2, &[host, 0]) {
+                        // The receiver of another channel would mislead the
+                        // switch checks: refuse it like a wrong slot reply.
+                        Ok(reply) if reply.params()[0] != host => {
+                            return Err(Error::UnexpectedReply(format!(
+                                "asked for the descriptor of channel slot {host}, got slot {}",
+                                reply.params()[0]
+                            )));
+                        }
                         Ok(reply) => parse_host_descriptor(reply.params()),
                         Err(e) => {
                             tracing::debug!(host, error = %e, "no host descriptor");
@@ -502,6 +510,22 @@ mod tests {
             long(1, 9, 0x0A, &[2, 0]),     // two channels, current 0
             long(1, 10, 0x1A, &[0, 0, 5]), // slot 0: not paired
             long(1, 10, 0x1A, &[0, 1, 5]), // asked slot 1, says slot 0
+        ]);
+        let features = HashMap::from([(id::CHANGE_HOST, Some(9)), (id::HOSTS_INFO, Some(10))]);
+        let mut dev = Device::with_features(&mut ch, 1, features);
+        assert!(matches!(
+            dev.host_slots().unwrap_err(),
+            Error::UnexpectedReply(_)
+        ));
+    }
+
+    /// Verifier probe (S1): a descriptor for another channel is refused.
+    #[test]
+    fn host_descriptor_for_another_slot_is_refused() {
+        let mut ch = channel(vec![
+            long(1, 9, 0x0A, &[2, 0]),     // two channels, current 0
+            long(1, 10, 0x1A, &[0, 1, 5]), // slot 0 paired
+            long(1, 10, 0x2A, &[1, 0xa0, 0x01, 1, 2, 3, 4, 5, 6]), // says host 1
         ]);
         let features = HashMap::from([(id::CHANGE_HOST, Some(9)), (id::HOSTS_INFO, Some(10))]);
         let mut dev = Device::with_features(&mut ch, 1, features);

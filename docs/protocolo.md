@@ -121,8 +121,9 @@ of 7 runs: the request for offset `0x10` took the daemon's offset-0 reply
 (`4d58204d617374657220335320466f72`, "MX Master 3S For"). Each channel now
 rotates the software ID through `1..=15` at every request, from a starting
 point that differs per channel and per process, so another reader's reply
-rarely matches. A Hosts Info `getHostInfo` reply must also name the slot
-asked for, or the read fails.
+rarely matches. Hosts Info `getHostInfo` and `getHostDescriptor` replies
+must also name the slot asked for, or the read fails (the switch checks
+rely on them).
 
 **Device name**: sub-register `0x60 + slot`, second request byte = chunk
 number starting at 1.

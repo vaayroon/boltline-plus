@@ -44,8 +44,8 @@ pub struct Local {
 
 impl Local {
     /// Adds what `found` reports to what was known: new receivers are
-    /// added, and each reported device's route replaces the one with the
-    /// same name (ignoring case). Devices not reported keep their last
+    /// added, and the routes reported for a device name replace those known
+    /// for it (names compared ignoring case). Devices not reported keep their last
     /// route: a device asleep, off or on the other computer reports nothing,
     /// and forgetting it would leave Flow without its channel.
     pub fn merge(&mut self, found: Local) {
@@ -54,15 +54,18 @@ impl Local {
                 self.receivers.push(r);
             }
         }
-        for route in found.routes {
-            match self
-                .routes
-                .iter_mut()
-                .find(|k| k.device.eq_ignore_ascii_case(&route.device))
-            {
-                Some(known) => *known = route,
-                None => self.routes.push(route),
-            }
+        // Grouped by name: two devices with the same name stay two routes,
+        // so the edge still refuses to pick one of them by name.
+        let mut found = found.routes;
+        while let Some(first) = found.first() {
+            let name = first.device.clone();
+            let same = |r: &Route| r.device.eq_ignore_ascii_case(&name);
+            let (group, rest): (Vec<Route>, Vec<Route>) = found.into_iter().partition(same);
+            found = rest;
+            let at = self.routes.iter().position(same);
+            self.routes.retain(|r| !same(r));
+            let at = at.unwrap_or(self.routes.len());
+            self.routes.splice(at..at, group);
         }
     }
 }
@@ -693,6 +696,28 @@ mod tests {
         assert_eq!(
             known.routes,
             vec![route("MX KEYS S", 2), route("MX Master 3S For Mac", 1)]
+        );
+    }
+
+    /// Verifier probe: two devices with the same name stay two routes, so
+    /// the edge still refuses to pick one by name.
+    #[test]
+    fn merge_keeps_same_name_devices_apart() {
+        let mut known = Local {
+            receivers: vec![],
+            routes: vec![route("MX Master 3S", 2), route("MX Keys S", 1)],
+        };
+        known.merge(Local {
+            receivers: vec![],
+            routes: vec![route("MX Master 3S", 1), route("mx master 3s", 3)],
+        });
+        assert_eq!(
+            known.routes,
+            vec![
+                route("MX Master 3S", 1),
+                route("mx master 3s", 3),
+                route("MX Keys S", 1)
+            ]
         );
     }
 

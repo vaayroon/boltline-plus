@@ -67,8 +67,10 @@ impl<T: Transport> Channel<T> {
         self
     }
 
-    /// Uses always `sw_id` (`1..=15`) instead of rotating software IDs.
+    /// Uses always `sw_id` (`1..=15`; out of range becomes `1`) instead of
+    /// rotating software IDs.
     pub fn with_sw_id(mut self, sw_id: u8) -> Self {
+        let sw_id = if (1..=15).contains(&sw_id) { sw_id } else { 1 };
         self.sw_ids = SwIds::Fixed(sw_id);
         self
     }
@@ -279,6 +281,15 @@ pub(crate) mod tests {
         assert!((0..40).all(|_| (1..=15).contains(&fresh.next_sw_id())));
         let mut fixed = Channel::new(MockTransport::default()).with_sw_id(0x0A);
         assert_eq!((fixed.next_sw_id(), fixed.next_sw_id()), (0x0A, 0x0A));
+    }
+
+    /// Verifier probe: a fixed software ID out of range is never used.
+    #[test]
+    fn fixed_sw_id_is_always_valid() {
+        for bad in [0, 16, 0xFF] {
+            let mut ch = Channel::new(MockTransport::default()).with_sw_id(bad);
+            assert!((1..=15).contains(&ch.next_sw_id()));
+        }
     }
 
     #[test]
