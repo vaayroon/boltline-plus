@@ -58,6 +58,34 @@ addressed through the receiver node by device index.
 top-level usage of its report descriptor, so `/dev/hidraw3` appears twice.
 Enumeration must deduplicate by path.
 
+### Devices behind Unifying and Lightspeed receivers
+
+The kernel driver `hid-logitech-dj` handles Unifying and Lightspeed
+receivers (not Bolt: the Bolt receiver `046d:c548` uses `hid-generic`). For
+each paired device it creates a virtual HID device with its own hidraw node.
+Seen on PC1 with a G502 Lightspeed and its receiver `046d:c539`:
+
+| hidraw | `HID_ID` | `HID_PHYS` | driver |
+|---|---|---|---|
+| receiver, interface 2 | `0003:046D:C539` | `usb-0000:05:00.4-1/input2` | `logitech-djreceiver` |
+| G502 | `0003:046D:407F` | `usb-0000:05:00.4-1/input2:1` | `logitech-hidpp-device` |
+
+- The device node reports bus USB, vendor `046d` and product = the device's
+  wireless ID (`407f`); hidapi gives it the receiver's USB name ("USB
+  Receiver"), so it looks like a device plugged in by cable.
+- In sysfs its parent is the receiver's HID device
+  (`.../3-1:1.2/0003:046D:C539.000B/0003:046D:407F.000C`), and `HID_PHYS`
+  ends with `:<slot>`.
+- HID++ pings at index `0xFF` on that node got no answer we recognise, even
+  with the mouse on: two pings with a retry each, 8 s per lookup.
+
+Enumeration skips hidraw nodes whose HID device hangs from another HID
+device; those devices are reached through their receiver. Other software
+(Solaar, logiops) does the same. Windows has no such driver. Lightspeed
+receivers themselves are not supported yet (they answer the Bolt pairing
+register `0xB5`/`0x51` with error `0x03`; Unifying and Lightspeed use the
+`0x2n` pages instead).
+
 ## Receiver registers (HID++ 1.0)
 
 Requests go to device index `0xFF`. Sub-ID `0x81` reads a short register,
