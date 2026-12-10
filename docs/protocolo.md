@@ -58,6 +58,34 @@ addressed through the receiver node by device index.
 top-level usage of its report descriptor, so `/dev/hidraw3` appears twice.
 Enumeration must deduplicate by path.
 
+### Devices behind Unifying and Lightspeed receivers
+
+The kernel driver `hid-logitech-dj` handles Unifying and Lightspeed
+receivers (not Bolt: the Bolt receiver `046d:c548` uses `hid-generic`). For
+each paired device it creates a virtual HID device with its own hidraw node.
+Seen on PC1 with a G502 Lightspeed and its receiver `046d:c539`:
+
+| hidraw | `HID_ID` | `HID_PHYS` | driver |
+|---|---|---|---|
+| receiver, interface 2 | `0003:046D:C539` | `usb-0000:05:00.4-1/input2` | `logitech-djreceiver` |
+| G502 | `0003:046D:407F` | `usb-0000:05:00.4-1/input2:1` | `logitech-hidpp-device` |
+
+- The device node reports bus USB, vendor `046d` and product = the device's
+  wireless ID (`407f`); hidapi gives it the receiver's USB name ("USB
+  Receiver"), so it looks like a device plugged in by cable.
+- In sysfs its parent is the receiver's HID device
+  (`.../3-1:1.2/0003:046D:C539.000B/0003:046D:407F.000C`), and `HID_PHYS`
+  ends with `:<slot>`.
+- HID++ pings at index `0xFF` on that node got no answer we recognise, even
+  with the mouse on: two pings with a retry each, 8 s per lookup.
+
+Enumeration skips hidraw nodes whose HID device hangs from another HID
+device; those devices are reached through their receiver. Other software
+(Solaar, logiops) does the same. Windows has no such driver. Lightspeed
+receivers themselves are not supported yet (they answer the Bolt pairing
+register `0xB5`/`0x51` with error `0x03`; Unifying and Lightspeed use the
+`0x2n` pages instead).
+
 ## Receiver registers (HID++ 1.0)
 
 Requests go to device index `0xFF`. Sub-ID `0x81` reads a short register,
@@ -70,6 +98,27 @@ Reply params `[0x00, count, 0x00]`. Observed `00 02 00` both with keyboard
 and mouse connected **and** with both switched away to another host, so the
 count does not reflect live connections (it likely counts paired devices).
 `boltline` derives the online count from pings instead.
+
+**Announce devices**: writing `0x02` to this register (`10 FF 80 02 02 00
+00`) makes the receiver send one connection notification `0x41` per paired
+device, then the write reply. Observed on PC1's Bolt receiver within 12 ms:
+
+| report | meaning |
+|---|---|
+| `10 01 41 10 01 78 b3` | slot 1 (MX Keys S), link up |
+| `10 03 41 10 02 34 b0` | slot 3 (MX Master 3S), link up |
+| `10 ff 80 02 00 00 00` | write reply |
+
+With both devices on the other computer, the notifications came with the
+link-lost bit (`0x40` of the first parameter) set: the daemon running at
+the same time printed `disconnected` for both. Every program reading the
+receiver sees these notifications. Lookups use them to skip pinging a
+device whose link is down: on PC2 a ping to a device off or away waited for
+the timeout (2 s, retried once), about 8 s per lookup with both away; on
+PC1 the same ping failed at once. Devices announced connected, or not
+announced, are still pinged. The daemon's Easy-Switch watcher reports a
+link state only when it changes, so these repeated announcements do not
+print `connected` again.
 
 ### `0x00` notification flags (short)
 
@@ -112,6 +161,21 @@ lookups at once made each other miss devices (seen on PC1 with two threads:
 1 of 2 devices found in about half the runs). The library runs one lookup
 at a time per process; another program reading at the same moment can still
 collide (for example `boltline list` while the daemon looks up).
+
+HID++ 2.0 replies have the same problem: a reply carries only feature
+index, function and software ID, and a Device Name chunk does not say which
+offset it holds. With every reader using software ID `0x0A`, `boltline list`
+on PC1 while the daemon looked up printed `MX Master 3S ForMX M` in about 1
+of 7 runs: the request for offset `0x10` took the daemon's offset-0 reply
+(`4d58204d617374657220335320466f72`, "MX Master 3S For"). Every request
+now takes the next software ID of `1..=15` from one counter shared by all
+channels of the process (shifted by the process ID), so two channels of the
+daemon reading at the same moment never share one, and another program's
+reply rarely matches. Observed once with a counter per channel: the
+daemon refused a Hosts Info reply (`asked for channel slot 0, got slot 77`);
+where that reply came from is not known. Hosts Info `getHostInfo` and `getHostDescriptor` replies
+must also name the slot asked for, or the read fails (the switch checks
+rely on them).
 
 **Device name**: sub-register `0x60 + slot`, second request byte = chunk
 number starting at 1.

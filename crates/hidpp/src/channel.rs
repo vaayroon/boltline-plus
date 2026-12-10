@@ -1,6 +1,7 @@
 //! Request/reply exchange over a [`Transport`].
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::error::Error;
@@ -14,6 +15,32 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(2);
 /// oldest is dropped.
 const MAX_PENDING: usize = 64;
 
+/// Software IDs a channel puts in its HID++ 2.0 requests.
+#[derive(Debug, Clone, Copy)]
+enum SwIds {
+    /// Always the same one.
+    Fixed(u8),
+    /// The next of `1..=15` at each request, after the last one used.
+    Rotating { last: u8 },
+    /// The next of `1..=15` from a counter that other channels draw from
+    /// too, shifted by the process ID.
+    Shared(&'static AtomicU32),
+}
+
+/// Counter behind the software IDs of every channel of this process. Every
+/// program reading a device sees every reply, and a reply carries only the
+/// software ID to tell whose request it answers (a name chunk does not even
+/// say which offset it is). One counter for the whole process means two
+/// channels reading at the same moment (the daemon's watcher and a Flow
+/// lookup) never use the same software ID; the process ID shifts it between
+/// processes, so two programs rarely do.
+static PROCESS_SW_IDS: AtomicU32 = AtomicU32::new(0);
+
+fn shared_sw_id(counter: &AtomicU32) -> u8 {
+    let n = counter.fetch_add(1, Ordering::Relaxed);
+    u8::try_from(n.wrapping_add(std::process::id()) % 15).unwrap_or(0) + 1
+}
+
 /// Sends HID++ requests and waits for their matching replies. Unrelated
 /// HID++ messages received meanwhile (notifications, other replies) are
 /// kept for [`Channel::next_message`]; non-HID++ reports are skipped.
@@ -21,6 +48,7 @@ pub struct Channel<T> {
     transport: T,
     timeout: Duration,
     pending: VecDeque<Message>,
+    sw_ids: SwIds,
 }
 
 impl<T: Transport> Channel<T> {
@@ -29,6 +57,7 @@ impl<T: Transport> Channel<T> {
             transport,
             timeout: DEFAULT_TIMEOUT,
             pending: VecDeque::new(),
+            sw_ids: SwIds::Shared(&PROCESS_SW_IDS),
         }
     }
 
@@ -41,6 +70,40 @@ impl<T: Transport> Channel<T> {
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
+    }
+
+    /// Uses always `sw_id` (`1..=15`; out of range becomes `1`) instead of
+    /// rotating software IDs.
+    pub fn with_sw_id(mut self, sw_id: u8) -> Self {
+        let sw_id = if (1..=15).contains(&sw_id) { sw_id } else { 1 };
+        self.sw_ids = SwIds::Fixed(sw_id);
+        self
+    }
+
+    /// Rotates software IDs starting after `last` (`0` starts at `1`).
+    pub fn with_sw_id_seed(mut self, last: u8) -> Self {
+        self.sw_ids = SwIds::Rotating { last };
+        self
+    }
+
+    /// Draws software IDs from `counter` instead of the process-wide one.
+    #[cfg(test)]
+    fn with_shared_sw_ids(mut self, counter: &'static AtomicU32) -> Self {
+        self.sw_ids = SwIds::Shared(counter);
+        self
+    }
+
+    /// Software ID for the next HID++ 2.0 request (`1..=15`; `0` is for
+    /// device notifications).
+    pub fn next_sw_id(&mut self) -> u8 {
+        match &mut self.sw_ids {
+            SwIds::Fixed(id) => *id,
+            SwIds::Rotating { last } => {
+                *last = *last % 15 + 1;
+                *last
+            }
+            SwIds::Shared(counter) => shared_sw_id(counter),
+        }
     }
 
     /// Sends a message without waiting for a reply. Used for commands after
@@ -220,6 +283,43 @@ pub(crate) mod tests {
         let next = ch.next_message(Duration::from_millis(10)).unwrap();
 
         assert_eq!(next, Some(Message::decode(&event).unwrap()));
+    }
+
+    #[test]
+    fn software_ids_rotate_through_1_to_15() {
+        let mut ch = Channel::new(MockTransport::default()).with_sw_id_seed(14);
+        let ids: Vec<u8> = (0..3).map(|_| ch.next_sw_id()).collect();
+        assert_eq!(ids, vec![15, 1, 2]);
+        let mut fresh = Channel::new(MockTransport::default());
+        assert!((0..40).all(|_| (1..=15).contains(&fresh.next_sw_id())));
+        let mut fixed = Channel::new(MockTransport::default()).with_sw_id(0x0A);
+        assert_eq!((fixed.next_sw_id(), fixed.next_sw_id()), (0x0A, 0x0A));
+    }
+
+    /// Two channels reading at the same time (the daemon's watcher and a
+    /// Flow lookup) must not hand out the same software ID: 15 requests in
+    /// a row, from either channel, all get different ones.
+    #[test]
+    fn channels_of_one_process_do_not_share_software_ids() {
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let mut a = Channel::new(MockTransport::default()).with_shared_sw_ids(&COUNTER);
+        let mut b = Channel::new(MockTransport::default()).with_shared_sw_ids(&COUNTER);
+        let mut ids: Vec<u8> = (0..8).map(|_| a.next_sw_id()).collect();
+        ids.extend((0..7).map(|_| b.next_sw_id()));
+        let mut unique = ids.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), 15, "{ids:?}");
+        assert!(ids.iter().all(|id| (1..=15).contains(id)));
+    }
+
+    /// Verifier probe: a fixed software ID out of range is never used.
+    #[test]
+    fn fixed_sw_id_is_always_valid() {
+        for bad in [0, 16, 0xFF] {
+            let mut ch = Channel::new(MockTransport::default()).with_sw_id(bad);
+            assert!((1..=15).contains(&ch.next_sw_id()));
+        }
     }
 
     #[test]

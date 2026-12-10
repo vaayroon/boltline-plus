@@ -42,8 +42,10 @@ sudo apt install ./boltline_*_amd64.deb
 systemctl --user enable --now boltline-daemon.service   # optional: Easy-Switch sync
 ```
 
-After an upgrade, run `systemctl --user restart boltline-daemon.service`
-if you enabled it. The package installs a udev rule so `boltline` works without root:
+After an upgrade, run
+`systemctl --user daemon-reload && systemctl --user restart boltline-daemon.service`
+if you enabled it (the reload avoids a harmless "unit file changed on disk"
+warning). The package installs a udev rule so `boltline` works without root:
 members of the `plugdev` group can use the Bolt receiver even before logging in, so the
 daemon works from boot. Unplug and replug the receiver after installing or upgrading, and if
 `boltline list` finds no devices.

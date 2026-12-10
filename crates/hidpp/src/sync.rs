@@ -40,8 +40,13 @@ pub struct FollowMove {
 /// Something the follower observed or did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
-    /// A tracked device connected to or disconnected from this host.
-    Connection { device: String, link_up: bool },
+    /// A tracked device (receiver slot `index`) connected to or
+    /// disconnected from this host.
+    Connection {
+        device: String,
+        index: u8,
+        link_up: bool,
+    },
     /// A tracked device announced it is leaving for `target` (0-based).
     HostChange { device: String, target: u8 },
     /// The other devices were moved (or would be, in dry-run mode).
@@ -64,6 +69,9 @@ struct State {
     features: HashMap<u16, Option<u8>>,
     /// Set after a failed lookup: no new attempt from reports before this.
     retry_after: Option<Instant>,
+    /// Link state last reported. Lookups make the receiver announce every
+    /// device again; an unchanged state is not reported twice.
+    online: bool,
 }
 
 /// Watches one HID++ interface and makes devices follow each other.
@@ -88,6 +96,7 @@ impl<T: Transport> Follower<T> {
                             name: d.name.clone(),
                             features: HashMap::new(),
                             retry_after: None,
+                            online: d.online,
                         },
                     )
                 })
@@ -114,8 +123,16 @@ impl<T: Transport> Follower<T> {
             if c.link_up && self.change_host_index(index).is_none() {
                 self.prepare(index);
             }
+            let changed = self
+                .devices
+                .get_mut(&index)
+                .is_some_and(|s| std::mem::replace(&mut s.online, c.link_up) != c.link_up);
+            if !changed {
+                return Ok(Vec::new());
+            }
             return Ok(vec![Event::Connection {
                 device,
+                index,
                 link_up: c.link_up,
             }]);
         }
@@ -257,21 +274,22 @@ impl<T: Transport> Follower<T> {
 }
 
 /// Polls every follower in turn, `slice` at a time, passing each event to
-/// `on_event`, until one of them fails (for example because its receiver
-/// was unplugged). Returns that error so the caller can rediscover.
+/// `on_event` with the position of the follower in `followers`, until one
+/// of them fails (for example because its receiver was unplugged). Returns
+/// that error so the caller can rediscover.
 /// Returns [`Error::NothingToWatch`] at once when `followers` is empty.
 pub fn watch<T: Transport>(
     followers: &mut [Follower<T>],
     slice: Duration,
-    mut on_event: impl FnMut(&Event),
+    mut on_event: impl FnMut(usize, &Event),
 ) -> Error {
     if followers.is_empty() {
         return Error::NothingToWatch;
     }
     loop {
-        for f in followers.iter_mut() {
+        for (i, f) in followers.iter_mut().enumerate() {
             match f.poll(slice) {
-                Ok(events) => events.iter().for_each(&mut on_event),
+                Ok(events) => events.iter().for_each(|e| on_event(i, e)),
                 Err(e) => return e,
             }
         }
@@ -378,7 +396,9 @@ mod tests {
     }
 
     fn follower(mock: MockTransport, mouse_online: bool, dry_run: bool) -> Follower<MockTransport> {
-        let ch = Channel::new(mock).with_timeout(Duration::from_millis(20));
+        let ch = Channel::new(mock)
+            .with_timeout(Duration::from_millis(20))
+            .with_sw_id(crate::device::SW_ID);
         Follower::new(ch, devices(mouse_online), dry_run)
     }
 
@@ -545,6 +565,7 @@ mod tests {
             first,
             vec![Event::Connection {
                 device: "MX Master 3S".into(),
+                index: MOUSE,
                 link_up: true
             }]
         );
@@ -557,6 +578,30 @@ mod tests {
         );
     }
 
+    /// A lookup asks the receiver to announce every device (every 10 s in
+    /// the daemon): a device already known connected is not reported again.
+    #[test]
+    fn a_repeated_link_state_is_not_reported_again() {
+        let mut mock = MockTransport::default();
+        startup(&mut mock);
+        let up = vec![0x10, MOUSE, 0x41, 0x10, 0x01, 0x34, 0xb0];
+        let down = vec![0x10, MOUSE, 0x41, 0x10, 0x41, 0x34, 0xb0];
+        for m in [up.clone(), down, up] {
+            mock.reads.push_back(m);
+        }
+        let mut f = follower(mock, true, false);
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            seen.extend(f.poll(Duration::from_millis(20)).unwrap());
+        }
+        let link = |link_up| Event::Connection {
+            device: "MX Master 3S".into(),
+            index: MOUSE,
+            link_up,
+        };
+        assert_eq!(seen, vec![link(false), link(true)]);
+    }
+
     #[test]
     fn watch_reports_events_until_the_receiver_fails() {
         let mut mock = MockTransport::default();
@@ -567,17 +612,21 @@ mod tests {
         let mut followers = [follower(mock, true, false)];
         let mut seen = Vec::new();
 
-        let err = watch(&mut followers, Duration::from_millis(20), |e| {
-            seen.push(e.clone())
+        let err = watch(&mut followers, Duration::from_millis(20), |i, e| {
+            seen.push((i, e.clone()))
         });
 
         assert!(matches!(err, Error::Transport(_)), "got {err:?}");
         assert_eq!(
             seen,
-            vec![Event::Connection {
-                device: "MX Master 3S".into(),
-                link_up: false
-            }]
+            vec![(
+                0,
+                Event::Connection {
+                    device: "MX Master 3S".into(),
+                    index: MOUSE,
+                    link_up: false
+                }
+            )]
         );
     }
 
@@ -624,7 +673,7 @@ mod tests {
     #[test]
     fn watch_returns_at_once_without_followers() {
         let mut followers: [Follower<MockTransport>; 0] = [];
-        let err = watch(&mut followers, Duration::from_millis(20), |_| {});
+        let err = watch(&mut followers, Duration::from_millis(20), |_, _| {});
         assert!(matches!(err, Error::NothingToWatch), "got {err:?}");
     }
 

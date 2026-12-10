@@ -2,6 +2,7 @@
 //! facing the paired computer, the peer places its pointer and keyboard and
 //! mouse move there with Change Host (see `docs/flow.md`).
 
+use std::collections::HashMap;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -14,13 +15,13 @@ use flow::link::unhex;
 use flow::message::Route;
 use flow::peer;
 use flow::session::{Event, Local, Session, SessionConfig};
+use flow::state::Remembered;
 use hidpp::discovery::DeviceEntry;
 use hidpp::switch::{current_receiver, plan_to_peer};
 use hidpp::transport::hidapi::HidBackend;
 
 use crate::{
-    Notice, SwitchTarget, apply_moves, candidates, reread_targets, switch_targets,
-    switch_targets_checked,
+    Lookup, Notice, SwitchTarget, apply_moves, candidates, lookup_targets, reread_targets,
 };
 
 /// How often the pointer position is read.
@@ -105,15 +106,21 @@ const START_RETRY: Duration = Duration::from_secs(10);
 /// (port in use, address not resolving) are printed once and retried; they
 /// never stop the Easy-Switch part of the daemon.
 ///
-/// Returns where the Easy-Switch follower reports key switches.
-pub fn start(dry_run: bool) -> std::sync::mpsc::Sender<KeySwitch> {
+/// Returns where the Easy-Switch follower reports what it sees.
+pub fn start(dry_run: bool) -> FlowLink {
     let (tx, switches) = std::sync::mpsc::channel();
+    let presence = Presence::default();
+    let link = FlowLink {
+        key_switches: tx,
+        presence: presence.clone(),
+    };
     std::thread::spawn(move || {
         let mut problem = Notice::default();
         loop {
             match prepare() {
-                Ok(Some((session, events, side, own, known))) => {
-                    return run(&session, &events, &switches, side, own, known, dry_run);
+                Ok(Some(p)) => {
+                    let devices = Devices::new(p.known.clone(), presence);
+                    return run(p, &switches, devices, dry_run);
                 }
                 Ok(None) => return,
                 Err(e) => {
@@ -125,15 +132,174 @@ pub fn start(dry_run: bool) -> std::sync::mpsc::Sender<KeySwitch> {
             std::thread::sleep(START_RETRY);
         }
     });
-    tx
+    link
 }
 
-type Prepared = (Session, Receiver<Event>, Edge, Local, Known);
+/// Where the Easy-Switch follower tells Flow what it sees.
+pub struct FlowLink {
+    /// Devices moved by their own Easy-Switch key.
+    pub key_switches: std::sync::mpsc::Sender<KeySwitch>,
+    /// Devices connecting and leaving.
+    pub presence: Presence,
+}
 
-/// Easy-Switch devices seen connected here by the last lookup that found
-/// any. Read again at the edge instead of looking for devices, which takes
-/// seconds.
+/// This computer's devices, as Flow knows them.
+#[derive(Clone)]
+struct Devices {
+    known: Known,
+    presence: Presence,
+    /// Set once the first lookup was taken in.
+    looked_up: Arc<(Mutex<bool>, std::sync::Condvar)>,
+}
+
+/// A crossing that reads devices longer than this says so.
+const SLOW_CROSSING: Duration = Duration::from_secs(1);
+
+/// How long a crossing waits for the first lookup after the start.
+const FIRST_LOOKUP_WAIT: Duration = Duration::from_secs(15);
+
+impl Devices {
+    fn new(known: Known, presence: Presence) -> Self {
+        Self {
+            known,
+            presence,
+            looked_up: Arc::default(),
+        }
+    }
+
+    /// Waits up to `timeout` for the first lookup; true once it was taken in.
+    fn wait_first_lookup(&self, timeout: Duration) -> bool {
+        let (done, changed) = &*self.looked_up;
+        let guard = done.lock().expect("first lookup lock");
+        let (guard, _) = changed
+            .wait_timeout_while(guard, timeout, |done| !*done)
+            .expect("first lookup lock");
+        *guard
+    }
+
+    /// Takes in what a lookup started at `at` found (see [`update_known`]).
+    /// A device away during the lookup stays known and is read at the edge
+    /// once it connects.
+    fn take(&self, lookup: &Lookup, at: Instant) {
+        record_lookup(&self.presence, lookup, at);
+        update_known(
+            &mut self.known.lock().expect("known devices lock"),
+            entries(&lookup.targets),
+            lookup.away.clone(),
+            address_key,
+        );
+        self.first_lookup_over();
+    }
+
+    /// The first lookup is over, taken in or failed: crossings stop waiting.
+    fn first_lookup_over(&self) {
+        let (done, changed) = &*self.looked_up;
+        *done.lock().expect("first lookup lock") = true;
+        changed.notify_all();
+    }
+}
+
+/// A started Flow session and what it starts from.
+struct Prepared {
+    session: Session,
+    events: Receiver<Event>,
+    edge: Edge,
+    /// What this computer reports first.
+    own: Local,
+    known: Known,
+    state: StateFile,
+}
+
+/// Devices of this computer's receivers: those with Easy-Switch seen by a
+/// lookup, and those away during it (they may have it). The ones connected
+/// now are read again at the edge instead of looking for devices, which
+/// takes seconds.
 type Known = Arc<Mutex<Vec<DeviceEntry>>>;
+
+/// Whether each receiver slot is connected to this computer: what the
+/// Easy-Switch watcher saw last (`connected` / `disconnected`), or a lookup
+/// when it is newer.
+#[derive(Clone, Default)]
+pub struct Presence(Arc<Mutex<Slots>>);
+
+/// Per receiver slot: connected or not, and since when that is known.
+type Slots = HashMap<(String, u8), (bool, Instant)>;
+
+impl Presence {
+    /// The watcher saw slot `index` of receiver `path` connect or leave.
+    pub fn set(&self, path: &str, index: u8, online: bool) {
+        self.lock()
+            .insert(slot_key(path, index), (online, Instant::now()));
+    }
+
+    /// A lookup started at `at` found the slot connected or not. Ignored if
+    /// the watcher saw a change since: the lookup may have read it before.
+    fn seen(&self, path: &str, index: u8, online: bool, at: Instant) {
+        let mut map = self.lock();
+        let slot = map.entry(slot_key(path, index)).or_insert((online, at));
+        if slot.1 <= at {
+            *slot = (online, at);
+        }
+    }
+
+    fn is_online(&self, path: &str, index: u8) -> Option<bool> {
+        self.lock().get(&slot_key(path, index)).map(|s| s.0)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Slots> {
+        self.0.lock().expect("presence lock")
+    }
+}
+
+/// The known devices to read at the edge: those connected now, and those
+/// nobody has seen yet (read to find out). Devices away are skipped: reading
+/// them only waits for a timeout.
+fn connected<T: Clone>(
+    known: &[T],
+    presence: &Presence,
+    key: impl Fn(&T) -> (String, u8),
+) -> Vec<T> {
+    known
+        .iter()
+        .filter(|k| {
+            let (path, index) = key(k);
+            presence.is_online(&path, index) != Some(false)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Records in `presence` what a lookup started at `at` found.
+fn record_lookup(presence: &Presence, lookup: &Lookup, at: Instant) {
+    let online = lookup.targets.iter().map(|t| (&t.entry, true));
+    let away = lookup.away.iter().map(|e| (e, false));
+    for (e, on) in online.chain(away) {
+        presence.seen(&e.address.interface.path(), e.address.index, on, at);
+    }
+}
+
+/// Takes in what a lookup found: devices `online` (read, with their own
+/// names) replace what was known about them; devices `away` are added only
+/// if unknown, so they keep the name read from them (the receiver's is
+/// shortened, `MX Master 3S M`, and would not match the peer's route).
+/// Devices of a receiver the lookup did not see at all are dropped: it was
+/// unplugged or came back under another path, and reading them at the edge
+/// would only fail.
+fn update_known<T>(
+    known: &mut Vec<T>,
+    online: Vec<T>,
+    away: Vec<T>,
+    key: impl Fn(&T) -> (String, u8),
+) {
+    let paths: Vec<String> = online.iter().chain(&away).map(|d| key(d).0).collect();
+    known.retain(|k| paths.contains(&key(k).0));
+    merge(known, online, &key);
+    for d in away {
+        if !known.iter().any(|k| key(k) == key(&d)) {
+            known.push(d);
+        }
+    }
+}
 
 fn prepare() -> anyhow::Result<Option<Prepared>> {
     let dir = config_dir()?;
@@ -153,12 +319,14 @@ fn prepare() -> anyhow::Result<Option<Prepared>> {
     let peer_address = peer::resolve(&peer_cfg.address, config.port)?;
     let listener = std::net::TcpListener::bind(("0.0.0.0", config.port))
         .with_context(|| format!("cannot listen on port {}", config.port))?;
-    let targets = HidBackend::new()
-        .map_err(anyhow::Error::from)
-        .and_then(|b| switch_targets(&b))
-        .unwrap_or_default();
-    let own = local_info(&targets);
-    let known = Arc::new(Mutex::new(entries(&targets)));
+    // Starts from what was remembered (S8), not from a device lookup: a
+    // lookup waits for every device that is off or away to time out (17 s
+    // seen with the mouse off and the keyboard on the other computer), and
+    // the edge would not switch meanwhile. The first lookup runs at once in
+    // the background (`refresh_loop`).
+    let (state, remembered) = StateFile::open(dir.clone());
+    let own = remembered.own;
+    let known = Known::default();
     let (session, events) = Session::start(
         listener,
         SessionConfig {
@@ -170,12 +338,20 @@ fn prepare() -> anyhow::Result<Option<Prepared>> {
         },
         own.clone(),
     )?;
+    session.remember_peer(remembered.peer);
     println!(
         "Flow: paired computer {} on the {} side.",
         peer_cfg.address,
         format!("{side:?}").to_lowercase()
     );
-    Ok(Some((session, events, edge_of(side), own, known)))
+    Ok(Some(Prepared {
+        session,
+        events,
+        edge: edge_of(side),
+        own,
+        known,
+        state,
+    }))
 }
 
 /// Receivers this computer's connected devices use now, and the channel
@@ -207,8 +383,15 @@ fn merge<T, K: PartialEq>(known: &mut Vec<T>, found: Vec<T>, key: impl Fn(&T) ->
     }
 }
 
-fn address_key(e: &DeviceEntry) -> (String, u8, String) {
-    (e.address.interface.path(), e.address.index, e.name.clone())
+/// A device is its receiver interface and slot. Not its name: a name read
+/// wrong once (or the receiver's spelling while the device was away) would
+/// leave a second entry for the same device, read again at every edge.
+fn address_key(e: &DeviceEntry) -> (String, u8) {
+    slot_key(&e.address.interface.path(), e.address.index)
+}
+
+fn slot_key(path: &str, index: u8) -> (String, u8) {
+    (path.to_owned(), index)
 }
 
 fn entries(targets: &[SwitchTarget]) -> Vec<DeviceEntry> {
@@ -234,27 +417,28 @@ struct State {
     dry_run: bool,
     screens: Vec<Screen>,
     screens_at: Instant,
-    known: Known,
+    devices: Devices,
     /// False right after a switch or an entry, until the pointer moves away
     /// from the edge: one crossing gives one switch.
     armed: bool,
 }
 
-fn run(
-    session: &Session,
-    events: &Receiver<Event>,
-    switches: &Receiver<KeySwitch>,
-    edge: Edge,
-    own: Local,
-    known: Known,
-    dry_run: bool,
-) {
+fn run(p: Prepared, switches: &Receiver<KeySwitch>, devices: Devices, dry_run: bool) {
+    let Prepared {
+        session,
+        events,
+        edge,
+        own,
+        state,
+        ..
+    } = p;
+    let (session, events) = (&session, &events);
     // Looking devices up takes seconds (HID timeouts on devices that are
     // away): never on the thread that watches the pointer and answers
     // entries, or the answers come too late.
     let s = session.clone();
-    let k = known.clone();
-    std::thread::spawn(move || refresh_loop(&s, own, &k));
+    let d = devices.clone();
+    std::thread::spawn(move || refresh_loop(&s, own, &d, &state));
     // Survives a lost desktop, and applies without one.
     let clip = ClipCtx::new(dry_run);
     let mut desktop_problem = Notice::default();
@@ -282,7 +466,7 @@ fn run(
             dry_run,
             screens: Vec::new(),
             screens_at: Instant::now() - SCREENS_EVERY,
-            known: known.clone(),
+            devices: devices.clone(),
             armed: true,
         });
         loop {
@@ -298,28 +482,72 @@ fn run(
 }
 
 /// Looks up this computer's receivers and routes again from time to time
-/// and tells the peer when they changed. Devices away on the other computer
-/// report nothing: the last known lists are kept.
-fn refresh_loop(session: &Session, mut own: Local, known: &Known) {
+/// and tells the peer when they changed. Devices away (on the other
+/// computer, asleep or off) report nothing: their last route is kept.
+fn refresh_loop(session: &Session, mut own: Local, devices: &Devices, state: &StateFile) {
     loop {
+        refresh(session, &mut own, devices);
+        devices.first_lookup_over();
+        // What the peer reported since is kept too.
+        state.save_if_changed(session);
         std::thread::sleep(RECEIVERS_EVERY);
-        let Ok(backend) = HidBackend::new() else {
-            continue;
+    }
+}
+
+/// One lookup of this computer's devices; tells the peer when what this
+/// computer reports changed.
+fn refresh(session: &Session, own: &mut Local, devices: &Devices) {
+    let Ok(backend) = HidBackend::new() else {
+        return;
+    };
+    let at = Instant::now();
+    let Ok(lookup) = lookup_targets(&backend) else {
+        return;
+    };
+    devices.take(&lookup, at);
+    // Devices away keep their last route (see `Local::merge`).
+    let mut merged = own.clone();
+    merged.merge(local_info(&lookup.targets));
+    if merged != *own {
+        *own = merged.clone();
+        session.set_own(merged);
+    }
+}
+
+/// The routes Flow learned, kept in the configuration directory so a
+/// restart or a reboot does not forget them (see `flow::state`).
+struct StateFile {
+    dir: std::path::PathBuf,
+    saved: Mutex<Remembered>,
+}
+
+impl StateFile {
+    /// Reads what was remembered in `dir`; a damaged file is reported and
+    /// remembers nothing.
+    fn open(dir: std::path::PathBuf) -> (Self, Remembered) {
+        let remembered = Remembered::load(&dir).unwrap_or_else(|e| {
+            println!("Flow: starting without the remembered routes ({e}).");
+            Remembered::default()
+        });
+        let file = Self {
+            dir,
+            saved: Mutex::new(remembered.clone()),
         };
-        let Ok(targets) = switch_targets(&backend) else {
-            continue;
+        (file, remembered)
+    }
+
+    fn save_if_changed(&self, session: &Session) {
+        let now = Remembered {
+            own: session.own(),
+            peer: session.peer(),
         };
-        // Added, never dropped here: a device asleep during this lookup is
-        // still read at the edge. A full lookup at the edge replaces the list.
-        merge(
-            &mut known.lock().expect("known devices lock"),
-            entries(&targets),
-            address_key,
-        );
-        let found = local_info(&targets);
-        if !found.routes.is_empty() && found != own {
-            own = found.clone();
-            session.set_own(found);
+        let mut saved = self.saved.lock().expect("state file lock");
+        if *saved == now {
+            return;
+        }
+        match now.save(&self.dir) {
+            Ok(()) => *saved = now,
+            Err(e) => tracing::warn!(error = %e, "flow: cannot save the routes"),
         }
     }
 }
@@ -470,27 +698,57 @@ fn cross(session: &Session, st: &State, position: u16) -> anyhow::Result<()> {
         anyhow::bail!("the other computer is not connected");
     }
     let started = Instant::now();
+    // Right after the start: the first lookup is running and a full lookup
+    // here would only wait for it, then do it all again.
+    st.devices.wait_first_lookup(FIRST_LOOKUP_WAIT);
+    let waited = started.elapsed();
     let backend = HidBackend::new()?;
-    let known = st.known.lock().expect("known devices lock").clone();
-    // Fast path: read the channels of the devices seen here again. If one
-    // of them does not answer, fall back to a full lookup.
-    let targets = match reread_targets(&backend, &known) {
+    let known = st.devices.known.lock().expect("known devices lock").clone();
+    // Fast path: read the channels of the devices connected here now. If
+    // one of them does not answer, fall back to a full lookup.
+    let now = connected(&known, &st.devices.presence, address_key);
+    let mut full = false;
+    let targets = match reread_targets(&backend, &now) {
         Ok(t) if !t.is_empty() => t,
         quick => {
+            full = true;
             if let Err(e) = quick {
                 tracing::debug!(error = %e, "flow: known devices not readable, full lookup");
             }
-            let (targets, unreadable) = switch_targets_checked(&backend)?;
-            if !unreadable.is_empty() {
+            let at = Instant::now();
+            let lookup = lookup_targets(&backend)?;
+            st.devices.take(&lookup, at);
+            if !lookup.unreadable.is_empty() {
                 // All devices or none: a device that cannot be read now
                 // could be left behind.
-                anyhow::bail!("cannot read {} right now", unreadable.join(", "));
+                anyhow::bail!("cannot read {} right now", lookup.unreadable.join(", "));
             }
-            *st.known.lock().expect("known devices lock") = entries(&targets);
-            targets
+            lookup.targets
         }
     };
-    tracing::debug!(elapsed = ?started.elapsed(), "flow: devices read");
+    let elapsed = started.elapsed();
+    if elapsed >= SLOW_CROSSING {
+        // Said, so a slow hand-over can be told apart in the log.
+        println!(
+            "Flow: devices read in {:.1} s ({}{}).",
+            elapsed.as_secs_f32(),
+            if full {
+                "full lookup"
+            } else {
+                "connected devices"
+            },
+            if waited >= SLOW_CROSSING {
+                format!(
+                    ", {:.1} s waiting for the first lookup",
+                    waited.as_secs_f32()
+                )
+            } else {
+                String::new()
+            }
+        );
+    } else {
+        tracing::debug!(?elapsed, "flow: devices read");
+    }
     let candidates = candidates(&targets);
     let routes: Vec<(String, u8)> = session
         .peer_routes()
@@ -586,7 +844,7 @@ mod tests {
             dry_run,
             screens: fake.screens().unwrap(),
             screens_at: Instant::now(),
-            known: Known::default(),
+            devices: Devices::new(Known::default(), Presence::default()),
             armed: true,
         });
         drain(
@@ -608,6 +866,134 @@ mod tests {
         assert_eq!(known, vec![("kbd", 1), ("mouse", 2)]);
         merge(&mut known, vec![("pen", 1)], |d| d.0);
         assert_eq!(known, vec![("kbd", 1), ("mouse", 2), ("pen", 1)]);
+    }
+
+    #[test]
+    fn a_device_renamed_by_a_later_lookup_keeps_one_entry() {
+        type Seen = (&'static str, u8, &'static str);
+        let key = |d: &Seen| slot_key(d.0, d.1);
+        let mut known: Vec<Seen> = vec![("/dev/hidraw7", 2, "MX Master 3S ForMX M")];
+        merge(
+            &mut known,
+            vec![("/dev/hidraw7", 2, "MX Master 3S For Mac")],
+            key,
+        );
+        assert_eq!(known, vec![("/dev/hidraw7", 2, "MX Master 3S For Mac")]);
+        // Another slot or receiver is another device.
+        merge(
+            &mut known,
+            vec![("/dev/hidraw8", 2, "MX Master 3S For Mac")],
+            key,
+        );
+        assert_eq!(known.len(), 2);
+    }
+
+    type Named = (&'static str, u8, &'static str);
+
+    fn named_key(d: &Named) -> (String, u8) {
+        slot_key(d.0, d.1)
+    }
+
+    /// A crossing right after the start waits for the first lookup instead
+    /// of starting a second one behind it (L16: 25 s on PC2).
+    #[test]
+    fn the_edge_waits_for_the_first_lookup() {
+        let devices = Devices::new(Known::default(), Presence::default());
+        assert!(!devices.wait_first_lookup(Duration::from_millis(20)));
+        let d = devices.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            let empty = Lookup {
+                targets: Vec::new(),
+                unreadable: Vec::new(),
+                away: Vec::new(),
+            };
+            d.take(&empty, Instant::now());
+        });
+        assert!(devices.wait_first_lookup(Duration::from_secs(5)));
+        t.join().unwrap();
+        assert!(devices.wait_first_lookup(Duration::ZERO));
+    }
+
+    /// Verifier probe (B1): a device away keeps the name read from it, not
+    /// the receiver's shortened one, so its route is found when it is back.
+    #[test]
+    fn devices_away_keep_the_name_read_from_the_device() {
+        let mut known: Vec<Named> = Vec::new();
+        let mac = ("/dev/hidraw7", 2, "MX Master 3S For Mac");
+        update_known(&mut known, vec![mac], vec![], named_key);
+        update_known(
+            &mut known,
+            vec![],
+            vec![("/dev/hidraw7", 2, "MX Master 3S M")],
+            named_key,
+        );
+        assert_eq!(known, vec![mac]);
+        // A device never read keeps the receiver's name meanwhile.
+        update_known(
+            &mut known,
+            vec![mac],
+            vec![("/dev/hidraw7", 3, "MX KEYS S")],
+            named_key,
+        );
+        assert_eq!(known, vec![mac, ("/dev/hidraw7", 3, "MX KEYS S")]);
+    }
+
+    /// Verifier probe (B2): a receiver that is gone (unplugged, or back
+    /// under another hidraw number) is forgotten, so the edge does not
+    /// fall back to a slow full lookup at every crossing.
+    #[test]
+    fn a_lookup_forgets_receivers_that_are_gone() {
+        let mut known: Vec<Named> = vec![("/dev/hidraw9", 1, "MX Keys S")];
+        let keys = ("/dev/hidraw7", 1, "MX Keys S");
+        update_known(
+            &mut known,
+            vec![keys],
+            vec![("/dev/hidraw7", 2, "MX Master 3S M")],
+            named_key,
+        );
+        assert_eq!(known, vec![keys, ("/dev/hidraw7", 2, "MX Master 3S M")]);
+    }
+
+    /// S7: a device that arrived after the last lookup is read at the edge
+    /// (it was left behind before); one the watcher saw leave is skipped
+    /// without waiting for it to time out.
+    #[test]
+    fn the_edge_reads_the_devices_connected_now() {
+        type Seen = (&'static str, u8);
+        let key = |d: &Seen| slot_key(d.0, d.1);
+        let known: Vec<Seen> = vec![
+            ("/dev/hidraw7", 1),
+            ("/dev/hidraw7", 2),
+            ("/dev/hidraw7", 3),
+        ];
+        let presence = Presence::default();
+        let lookup = Instant::now();
+        presence.seen("/dev/hidraw7", 1, false, lookup);
+        presence.seen("/dev/hidraw7", 2, true, lookup);
+        presence.seen("/dev/hidraw7", 3, true, lookup);
+        presence.set("/dev/hidraw7", 1, true);
+        presence.set("/dev/hidraw7", 3, false);
+        assert_eq!(
+            connected(&known, &presence, key),
+            vec![("/dev/hidraw7", 1), ("/dev/hidraw7", 2)]
+        );
+    }
+
+    /// A lookup started before the watcher saw a change does not undo it;
+    /// a device nobody has seen yet is read (its state is unknown).
+    #[test]
+    fn an_older_lookup_does_not_undo_what_the_watcher_saw() {
+        let presence = Presence::default();
+        let lookup = Instant::now();
+        presence.set("/dev/hidraw7", 1, true);
+        presence.seen("/dev/hidraw7", 1, false, lookup);
+        assert_eq!(presence.is_online("/dev/hidraw7", 1), Some(true));
+        presence.seen("/dev/hidraw7", 1, false, Instant::now());
+        assert_eq!(presence.is_online("/dev/hidraw7", 1), Some(false));
+        assert_eq!(presence.is_online("/dev/hidraw8", 1), None);
+        let known = vec![("/dev/hidraw8", 1)];
+        assert_eq!(connected(&known, &presence, |d| slot_key(d.0, d.1)), known);
     }
 
     /// Verifier probe (B1): a dry run never moves the pointer.
@@ -663,7 +1049,7 @@ mod tests {
             dry_run: true,
             screens: fake.screens().unwrap(),
             screens_at: Instant::now(),
-            known: Known::default(),
+            devices: Devices::new(Known::default(), Presence::default()),
             armed: true,
         });
         let deadline = Instant::now() + Duration::from_secs(2);

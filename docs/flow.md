@@ -42,11 +42,19 @@ device is connected to a computer, that computer's daemon knows the channel
 the device uses to reach it; the daemons tell each other these routes
 (device name and channel) and the identities of their own receivers (the 6
 bytes each device stores per channel in Hosts Info, see
-`docs/protocolo.md`). For each device, the target is the channel the peer
+`docs/protocolo.md`). Each daemon keeps the last route of every device,
+when it looks up its own devices and when the peer reports: a device asleep,
+off or on the other computer reports nothing and keeps the route it had.
+Both lists (its own and the peer's) are saved in `flow-state.json`, so a
+restart or a reboot of either computer does not forget them; what the peer
+reports after a restart replaces what was remembered for those devices. Device
+names are compared ignoring case (receivers and devices spell them
+differently). For each device, the target is the channel the peer
 reported for it. A receiver identity alone is not enough: after an unpair,
 a stale channel still names the same receiver as the real one. Without a
 route for the device, the target is the paired channel whose receiver the
-peer reported. If the peer reported
+peer reported; if several are (a stale one after an unpair), the channel
+every reported device uses wins when it is one of them. If the peer reported
 none yet (its devices have never been connected while its daemon ran), the
 target is the only paired channel whose receiver differs from the current
 one. With no match or several matches, nothing is switched. The result
@@ -59,11 +67,19 @@ current receiver), all devices or none.
 2. Read the channels of the devices again and plan the moves for all of
    them; any refusal stops here. Looking for devices takes seconds, so the
    daemon does it every 10 s in the background and, at the edge, only reads
-   the channels of the devices that lookup found (about 0.4 s for two Bolt
-   devices). If one of them does not answer, it falls back to a full lookup.
-   The background lookup only adds devices to that list (a device asleep
-   during it is still read at the edge); a full lookup at the edge replaces
-   it. A device connected in the last 10 s may not be in the list yet.
+   the channels of the devices connected now (about 0.4 s for two Bolt
+   devices). Flow knows every device paired with this computer's receivers,
+   connected or not, and takes their state from the Easy-Switch watcher
+   (the `connected` / `disconnected` lines), so a device that arrived a
+   moment ago is moved with the others and a device away is skipped
+   without waiting for it to time out. A lookup older than the watcher's
+   last report does not undo it. If a connected device does not answer, it
+   falls back to a full lookup. Lookups add devices to the list and refresh
+   the names of those they read; a device away keeps the name read from it
+   (the receiver's is shortened, `MX Master 3S M`, and would not match the
+   peer's route). A device is its receiver and slot, so a name read wrong
+   once does not leave a second entry; the devices of a receiver a lookup no
+   longer finds (unplugged, or back under another path) are dropped.
 3. Send `Enter { id, position }`; the peer places its pointer and answers
    `Entered { id }`. Without that answer within 1 s, nothing is switched.
    A daemon in `--dry-run` only prints where the pointer would go and does
@@ -84,6 +100,13 @@ current receiver), all devices or none.
   that device's channel number; with the same channel for the peer on all
   devices (the usual setup) this is the same move.
 
+- The daemon starts Flow from the remembered routes (`flow-state.json`) and
+  looks its devices up in the background: that lookup waits for every
+  device that is off or away to time out (17 s seen with the mouse off and
+  the keyboard on the other computer). A crossing before it finishes waits
+  for it (up to 15 s) and switches when it is done, instead of starting a
+  second lookup behind it. A crossing that takes 1 s or more to read the
+  devices says so in the log (`Flow: devices read in ...`).
 - A hand-over that falls back to a full device lookup waits if the
   background lookup is running (one lookup at a time per process, see
   `docs/protocolo.md`): up to a few seconds more, rarely.
@@ -194,6 +217,11 @@ Under `$XDG_CONFIG_HOME/boltline/` (default `~/.config/boltline/`):
   the screen the peer is on (`left`, `right`, `top`, `bottom`).
   `clipboard = false` turns clipboard sharing off; the key is written only
   when off, and versions before it refuse a file that has it.
+- `flow-state.json`: the receivers and routes this computer and the peer
+  reported last (see "Which channel leads to the peer"), written by the
+  daemon when they change (checked every 10 s). Entries are never removed:
+  after replacing a receiver or renaming a device, stop the daemon and delete
+  the file. A damaged file is reported and ignored.
 
 ## Messages
 
@@ -206,7 +234,9 @@ JSON inside the encrypted frames, so the set can grow:
   this computer's receiver identities in hex and may be absent.
 - `Receivers { receivers, routes }`: the lists changed. `routes` (also in
   `Hello`, may be absent) holds `{ device, channel }` for each device
-  connected to the sender: the 1-based channel it uses to reach the sender.
+  the sender has seen connected: the 1-based channel it uses to reach the
+  sender. The receiver adds both lists to what it knew (see "Which channel
+  leads to the peer").
 - `Ping`, `Pong`: liveness.
 - `Enter { id, position }`: the pointer comes to the receiving computer
   through its edge facing the sender, at `position` (0..=10000).

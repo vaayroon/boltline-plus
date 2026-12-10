@@ -395,19 +395,35 @@ struct SwitchTarget {
 
 /// Connected devices that support Easy-Switch, with their channels.
 fn switch_targets(backend: &HidBackend) -> anyhow::Result<Vec<SwitchTarget>> {
-    Ok(switch_targets_checked(backend)?.0)
+    Ok(lookup_targets(backend)?.targets)
 }
 
-/// Like [`switch_targets`], plus the names of connected devices whose
-/// details could not be read at all (they may support Easy-Switch).
-fn switch_targets_checked(
-    backend: &HidBackend,
-) -> anyhow::Result<(Vec<SwitchTarget>, Vec<String>)> {
-    let mut out = Vec::new();
-    let mut unreadable = Vec::new();
+/// What a full device lookup found.
+struct Lookup {
+    /// Connected devices with Easy-Switch.
+    targets: Vec<SwitchTarget>,
+    /// Names of connected devices whose details could not be read at all
+    /// (they may support Easy-Switch).
+    unreadable: Vec<String>,
+    /// Devices paired with a receiver but not connected now.
+    away: Vec<DeviceEntry>,
+}
+
+/// Looks up every device: like [`switch_targets`], plus the devices that
+/// could not be read and those away.
+fn lookup_targets(backend: &HidBackend) -> anyhow::Result<Lookup> {
+    let mut out = Lookup {
+        targets: Vec::new(),
+        unreadable: Vec::new(),
+        away: Vec::new(),
+    };
     for entry in devices(&discover(backend)) {
         if matches!(entry.presence, Presence::Online(_)) && entry.details.is_none() {
-            unreadable.push(entry.name.clone());
+            out.unreadable.push(entry.name.clone());
+            continue;
+        }
+        if entry.presence == Presence::Unreachable {
+            out.away.push(entry);
             continue;
         }
         let Some(host) = entry.details.as_ref().and_then(|d| d.host) else {
@@ -425,9 +441,9 @@ fn switch_targets_checked(
                 }
             })
             .ok();
-        out.push(SwitchTarget { entry, host, slots });
+        out.targets.push(SwitchTarget { entry, host, slots });
     }
-    Ok((out, unreadable))
+    Ok(out)
 }
 
 /// Reads the channels of devices found by an earlier lookup again, without
@@ -561,11 +577,11 @@ impl Notice {
 
 fn daemon(dry_run: bool) -> anyhow::Result<()> {
     let mut backend = backend()?;
-    let key_switches = flow_daemon::start(dry_run);
+    let flow = flow_daemon::start(dry_run);
     let mut status = Notice::default();
     let mut refresh_error = Notice::default();
     loop {
-        let (mut followers, problems) = discover_followers(&backend, dry_run);
+        let (mut followers, paths, problems) = discover_followers(&backend, dry_run);
         if followers.is_empty() {
             let message = if problems.is_empty() {
                 "Waiting for a receiver with two or more paired devices...".to_owned()
@@ -580,15 +596,22 @@ fn daemon(dry_run: bool) -> anyhow::Result<()> {
             }
         } else {
             status.clear();
-            let err = watch(&mut followers, POLL_SLICE, |event| {
+            let err = watch(&mut followers, POLL_SLICE, |i, event| {
                 print_event(event);
-                // Flow sends the clipboard when the key leads to its peer.
-                if let Event::HostChange { device, target } = event {
-                    let _ = key_switches.send(flow_daemon::KeySwitch {
-                        device: device.clone(),
-                        target: *target,
-                        at: std::time::Instant::now(),
-                    });
+                match event {
+                    // Flow reads at the edge only the devices connected now.
+                    Event::Connection { index, link_up, .. } => {
+                        flow.presence.set(&paths[i], *index, *link_up);
+                    }
+                    // Flow sends the clipboard when the key leads to its peer.
+                    Event::HostChange { device, target } => {
+                        let _ = flow.key_switches.send(flow_daemon::KeySwitch {
+                            device: device.clone(),
+                            target: *target,
+                            at: std::time::Instant::now(),
+                        });
+                    }
+                    _ => {}
                 }
             });
             println!("Receiver lost ({err}); looking for it again.");
@@ -606,13 +629,14 @@ fn daemon(dry_run: bool) -> anyhow::Result<()> {
     }
 }
 
-/// One follower per receiver with two or more paired devices, plus the
-/// receivers that could not be opened.
+/// One follower per receiver with two or more paired devices, the path of
+/// each one's receiver, and the receivers that could not be opened.
 fn discover_followers(
     backend: &HidBackend,
     dry_run: bool,
-) -> (Vec<Follower<HidapiTransport>>, Vec<String>) {
+) -> (Vec<Follower<HidapiTransport>>, Vec<String>, Vec<String>) {
     let mut out = Vec::new();
+    let mut paths = Vec::new();
     let mut problems = Vec::new();
     for node in discover(backend) {
         let Node::Receiver {
@@ -655,13 +679,16 @@ fn discover_followers(
             if dry_run { " [dry run]" } else { "" }
         );
         out.push(Follower::new(Channel::new(transport), tracked, dry_run));
+        paths.push(interface.path());
     }
-    (out, problems)
+    (out, paths, problems)
 }
 
 fn print_event(event: &Event) {
     match event {
-        Event::Connection { device, link_up } => {
+        Event::Connection {
+            device, link_up, ..
+        } => {
             let state = if *link_up {
                 "connected"
             } else {

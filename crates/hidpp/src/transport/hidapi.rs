@@ -68,7 +68,9 @@ impl HidBackend {
     /// Lists Logitech HID++ interfaces (receivers and direct devices).
     ///
     /// On Linux one hidraw node is reported once per top-level usage, so
-    /// results are deduplicated by path.
+    /// results are deduplicated by path. Nodes the kernel creates for
+    /// devices paired with a Unifying or Lightspeed receiver are left out:
+    /// those devices are reached through their receiver.
     pub fn enumerate(&self) -> Vec<InterfaceInfo> {
         let mut seen = std::collections::HashSet::new();
         self.api
@@ -76,6 +78,7 @@ impl HidBackend {
             .filter(|d| d.vendor_id() == LOGITECH_VENDOR_ID && d.usage_page() == HIDPP_USAGE_PAGE)
             .filter(|d| !cfg!(windows) || d.usage() == 0x0002)
             .filter(|d| seen.insert(d.path().to_owned()))
+            .filter(|d| !exposed_behind_receiver(d.path()))
             .map(|d| InterfaceInfo {
                 path: d.path().to_owned(),
                 vendor_id: d.vendor_id(),
@@ -125,4 +128,78 @@ impl Transport for HidapiTransport {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Whether hidraw node `path` belongs to a device the kernel exposes behind
+/// a receiver (driver `hid-logitech-dj`: Unifying, Lightspeed; not Bolt).
+/// Such a node only relays to its receiver, and HID++ pings sent to it at
+/// index `0xFF` get no answer we recognise (8 s of timeouts per lookup on
+/// PC2 with a G502 Lightspeed). Other software (Solaar, logiops) skips it
+/// too. Other systems have no such nodes.
+#[cfg(target_os = "linux")]
+fn exposed_behind_receiver(path: &std::ffi::CStr) -> bool {
+    let Some(node) = path
+        .to_str()
+        .ok()
+        .and_then(|p| std::path::Path::new(p).file_name())
+    else {
+        return false;
+    };
+    let link = std::path::Path::new("/sys/class/hidraw")
+        .join(node)
+        .join("device");
+    let skip = std::fs::canonicalize(link).is_ok_and(|dir| is_behind_receiver(&dir));
+    if skip {
+        tracing::debug!(path = ?path, "skipping a device exposed behind its receiver");
+    }
+    skip
+}
+
+#[cfg(not(target_os = "linux"))]
+fn exposed_behind_receiver(_path: &std::ffi::CStr) -> bool {
+    false
+}
+
+/// Whether HID device directory `dir` (in sysfs) hangs from another HID
+/// device instead of a USB interface or a virtual bus.
+#[cfg(any(target_os = "linux", test))]
+fn is_behind_receiver(dir: &std::path::Path) -> bool {
+    dir.parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .is_some_and(is_hid_device_name)
+}
+
+/// sysfs name of an HID device: `BBBB:VVVV:PPPP.NNNN` (hex bus, vendor,
+/// product, instance).
+#[cfg(any(target_os = "linux", test))]
+fn is_hid_device_name(name: &str) -> bool {
+    let hex4 = |s: &str| s.len() == 4 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let Some((ids, instance)) = name.split_once('.') else {
+        return false;
+    };
+    let parts: Vec<&str> = ids.split(':').collect();
+    parts.len() == 3 && parts.iter().all(|p| hex4(p)) && hex4(instance)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+
+    /// Real sysfs paths from PC1: a Bolt receiver, a Lightspeed receiver
+    /// (c539) and the G502 the kernel exposes behind it (407f).
+    #[test]
+    fn only_devices_the_kernel_exposes_behind_a_receiver_are_skipped() {
+        let lightspeed = "/sys/devices/pci0000:00/0000:00:08.1/0000:05:00.4/usb3/3-1/3-1:1.2/0003:046D:C539.000B";
+        let g502 = format!("{lightspeed}/0003:046D:407F.000C");
+        let bolt = "/sys/devices/pci0000:00/0000:00:08.3/0000:06:00.3/usb6/6-1/6-1:1.0/0003:046D:C548.0001";
+        let bluetooth = "/sys/devices/virtual/misc/uhid/0005:046D:B034.0010";
+
+        assert!(is_behind_receiver(Path::new(&g502)));
+        assert!(!is_behind_receiver(Path::new(lightspeed)));
+        assert!(!is_behind_receiver(Path::new(bolt)));
+        assert!(!is_behind_receiver(Path::new(bluetooth)));
+    }
 }

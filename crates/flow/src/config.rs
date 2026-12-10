@@ -208,7 +208,7 @@ fn write_private(path: &Path, text: &str) -> Result<(), Error> {
     result
 }
 
-fn temp_path(path: &Path) -> std::path::PathBuf {
+pub(crate) fn temp_path(path: &Path) -> std::path::PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos());
@@ -217,7 +217,7 @@ fn temp_path(path: &Path) -> std::path::PathBuf {
     path.with_file_name(name)
 }
 
-fn write_new(path: &Path, text: &str, private: bool) -> Result<(), Error> {
+pub(crate) fn write_new(path: &Path, text: &str, private: bool) -> Result<(), Error> {
     use std::io::Write;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
