@@ -27,7 +27,7 @@ Branch: `fix/flow-device-identity`. Delivery: `ask-on-risk`. Tests: `cargo test 
 - [x] T7 (S7) connection state from the watcher; read only connected devices. Route: inline. Risk: item 4 (threads share state). RED (compile: no `Presence`, `connected`), GREEN workspace tests and clippy.
 - [x] T8 (S8) routes kept in a state file. Route: inline. Risk: none (new file). RED (compile: no `Remembered`, `remember_peer`), GREEN workspace tests and clippy.
 - [x] T9 (S10) skip device nodes behind a receiver (Linux sysfs check). Route: inline. Risk: none (new filter; a test pins real sysfs paths). RED (compile: no `is_behind_receiver`), GREEN workspace tests and clippy; PC1 `list` with the G502 dongle 8.2 s -> 2.1 s.
-- [ ] T5 (S6, S7, S8, S10) hardware test (user runs it).
+- [x] T5 (S6, S7, S8, S10) hardware test (user runs it). Passed with 795242c (L22).
 
 ## Log
 
@@ -53,3 +53,4 @@ Branch: `fix/flow-device-identity`. Delivery: `ask-on-risk`. Tests: `cargo test 
 - L19 (2026-12-09) T5 rerun with 711223c. User: "No veo mejora la verdad jajaja". PC2 `boltline list` with debug: Bolt receiver done in 1.6 s; the other 8 s went to `/dev/hidraw8`, "USB Receiver 046d:407f", two 0xFF pings with a retry each, all timing out. The announce write was not the fix for this.
 - L20 (2026-12-09) User stopped a quick-ping change: "espera espera, asumes muchas cosas. Pregunta primero. No cambios a lo locao. Tengo un raton gaming con su dongle. Es un G502 Lightspeed." The change was discarded. Research (kernel hid-logitech-dj, Solaar, logiops): 407f is the G502 Lightspeed wireless ID; the kernel creates one hidraw node per device behind Unifying/Lightspeed receivers (not Bolt); Solaar and logiops skip those nodes. PC1 with the dongle: the node hangs from the receiver's HID device in sysfs; pings time out even with the mouse on.
 - L21 (2026-12-10) User agreed: skip those nodes now, Lightspeed/Unifying support later on its own branch ("si adelante!"). T9 done.
+- L22 (2026-12-10) T5 with 795242c, mouse-off sequence on PC2. User: "esta vez ha sido muy fluido, o eso he sentido." PC2: service 12:43:37, `Watching` 12:43:37 (before: 9 s later); mouse connected 12:43:43, Flow switched it 12:43:48 with no slow-read line (under 1 s). PC1: pointer in 12:43:48; crossing back 12:43:55 moved keyboard and mouse together. A doubled Easy-Switch notice from the keyboard (PC2 12:41:39) only printed "No other device to move.". All S6 cases verified on hardware.
